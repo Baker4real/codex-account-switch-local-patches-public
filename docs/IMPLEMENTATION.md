@@ -138,6 +138,11 @@ tag 合并到本地源码、保留补丁并重新构建，再替换已安装文�
 安装目录的 exe 还是 runtime CLI 副本（同版本的本地重编不改版本号，是否同一构建要比对文件
 哈希），`stage` 指出卡在哪一步。日志写入失败不影响重启结果。
 
+日志只记上面三个入口发起的重启。Codex 的商店包自动更新时会强制关闭旧版（AppX 部署选项
+`ForceTargetApplicationShutdownOption`），随后新版启动；这种重启不经过切换器，日志里没有记录。
+遇到日志里找不到的重启，到事件日志 `Microsoft-Windows-AppXDeploymentServer/Operational` 按时间查
+`OpenAI.Codex` 的 Register 记录核对（2026-11-07 实测一次）。
+
 ## Windows 构建与远端部署
 
 本机替换安装版的主路径是：

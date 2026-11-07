@@ -71,7 +71,7 @@ npm run build
 npm run tauri:build:windows:portable
 ```
 
-产物为 `src-tauri\target\x86_64-pc-windows-msvc\release\codex_switch.exe`。替换安装目录时必须同时复制同一构建产生的 x64 `WebView2Loader.dll`；loader 通常位于 `release\build\webview2-com-sys-*\out\x64\`，不保证在 release 根目录。
+产物为 `src-tauri\target\x86_64-pc-windows-msvc\release\codex_switch.exe`。替换本机安装版用 `npm run install:windows:local -- -InstallDir '<安装目录>'`：它把这个 exe、同一构建产生的 x64 `WebView2Loader.dll`（通常位于 `release\build\webview2-com-sys-*\out\x64\`，不保证在 release 根目录）和已存在的 runtime CLI `%CODEX_HOME%\account_backup\windows\codex_switch_cli.exe` 作为一套替换，前后核对 SHA-256，失败时整套恢复；目标文件正被运行时直接拒绝。只换安装目录会让「重启 Codex」快捷方式继续运行旧构建。
 
 GitHub Actions 的 Windows CI 和构建只在 `windows-latest` 上执行；tag release 仅附加 Windows NSIS `.exe`，中性的 release 编排 runner 不参与平台构建。版本号源头是 `package.json`，常用命令：
 

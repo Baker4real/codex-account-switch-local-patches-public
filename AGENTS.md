@@ -18,7 +18,7 @@
 - 浏览器路由只认显式 profile metadata；账号写回按 live `auth.json` identity 路由，marker 只作提示。无法证明 identity 或命中未管理漂移时失败闭锁。
 - 切换与重启复用 Windows Store package identity、稳定空快照、生命周期锁和事务回滚；主窗口按钮、CLI `restart` 与桌面「重启 Codex」快捷方式共用同一实现。失败先恢复 root、槽位、marker 与相关索引，再决定是否重开 Codex。
 - Profile 复制只管理账号态文件；全局 skills、plugins、cache、sqlite、rules、memories、runtime 与机器本地资产保持隔离。凭据、token、cookie 和完整账号标识不进入日志或远端复用。
-- 安装替换把同一次 Windows MSVC 构建的 `codex_switch.exe` 与 x64 `WebView2Loader.dll` 视为不可拆分产物。远端替换只针对实时解析的快捷方式目标，前后验证双文件 SHA-256，失败时恢复成套旧版本。
+- 安装替换把同一次 Windows MSVC 构建的 `codex_switch.exe`、x64 `WebView2Loader.dll` 和存在时用同一 exe 覆盖的 runtime CLI（`account_backup\windows\codex_switch_cli.exe`）视为一套不可拆分的产物。远端替换只针对实时解析的快捷方式目标，前后验证整套 SHA-256，失败时恢复成套旧版本。
 
 ## Git 发布边界
 
