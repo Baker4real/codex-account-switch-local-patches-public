@@ -20,7 +20,8 @@ intent: "Windows 实现说明"
   `.active_profile`。两者都只是路由提示，不是账号身份证明。
 - 自动快照：`account_backup\_autosave\<timestamp>\auth.json`。
 - Windows runtime：`account_backup\windows\`，包括 `install_state.json`、
-  `quota_cache.json`、`login_runtime`、`refresh_runtime` 和 `codex_switch_cli.exe`。
+  `quota_cache.json`、`login_runtime`、`refresh_runtime`、`codex_switch_cli.exe` 和重启日志
+  `restart_log.jsonl`（满 64 KiB 轮转为 `restart_log.1.jsonl`）。
 - Windows 命令 shim：`%CODEX_HOME%\bin\codex.cmd`。
 - 已停用统计功能的历史数据可能仍位于 `account_backup\openai_usage.sqlite`、归因 JSONL
   和 `%CODEX_HOME%\usage_evidence\`。当前运行时不读取、不更新也不自动删除这些文件；
@@ -130,6 +131,12 @@ tag 合并到本地源码、保留补丁并重新构建，再替换已安装文�
 快捷方式，目标为 `%CODEX_HOME%\account_backup\windows\codex_switch_cli.exe restart`；
 `install` 不会自动创建。`uninstall` 删除该快捷方式。已初始化的 Codex home 不要为补快捷方式
 再跑完整 `install`（会把 live `auth.json` 覆盖到 profile `a`）。
+
+每次重启都向 `account_backup\windows\restart_log.jsonl` 追加一行 JSON，记录实际运行的 exe
+路径与版本、走到的阶段（`lock` / `exit` / `launch` / `start` / `done`）、成败与错误码、
+是否动用了强制结束（`forced_termination`）和耗时。重启失败时先看最后一行：`exe` 说明跑的是
+安装目录的 exe 还是 runtime CLI 副本（同版本的本地重编不改版本号，是否同一构建要比对文件
+哈希），`stage` 指出卡在哪一步。日志写入失败不影响重启结果。
 
 ## Windows 构建与远端部署
 

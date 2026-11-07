@@ -200,6 +200,11 @@ npm run deploy:windows:remote-desktop -- -RemoteTarget '<user>@<host>' -RemoteDe
   busy 状态，成功或失败后恢复。已初始化的机器不要为了补快捷方式再跑完整 `install`：
   它会把 live `auth.json` 覆盖到 profile `a`；只需把新构建 exe 复制到 runtime CLI 路径，
   再执行 `install-shortcut`。
+- 每次重启（三个入口都算）都向 `account_backup/windows/restart_log.jsonl` 追加一行 JSON：
+  UTC 时间、实际运行的 exe 路径与版本、走到的阶段（`lock` / `exit` / `launch` / `start` /
+  `done`）、成败、错误码与原文、`app_was_running` / `had_processes` / `forced_termination`
+  和耗时；文件满 64 KiB 轮转为 `restart_log.1.jsonl`。日志只作诊断：写入失败不得改变重启
+  结果，也不得写入账号身份、token 或其他凭据。
 - 已停用的统计功能遗留 `openai_usage.sqlite`、归因 JSONL 和 `usage_evidence` 目录只作为
   历史数据保留；应用不得继续采集，也不得自动删除。历史系统目录仍必须从 profile 扫描中排除。
 - 本地 Windows MSVC 构建必须使用 `npm run tauri:build:windows:portable`；

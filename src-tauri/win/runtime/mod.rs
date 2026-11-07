@@ -6,6 +6,7 @@ pub mod process;
 pub mod profile_actions;
 pub mod profiles_index;
 pub mod refresh_runtime;
+pub mod restart_log;
 pub mod switch;
 
 pub use crate::shared::{

@@ -1445,6 +1445,7 @@ fn force_remaining_app_processes_until_stable<O: AppProcessOps + ?Sized>(
                 .iter()
                 .map(|process| process.process_id)
                 .collect::<Vec<_>>();
+            observation.forced_termination = true;
             ops.terminate(&process_ids, true)?;
         }
         if attempt + 1 < attempts {
@@ -2544,6 +2545,7 @@ mod tests {
         last_processes: Vec<WindowsStoreProcess>,
         terminations: Vec<(Vec<u32>, bool)>,
         sleeps: usize,
+        fail_forced_termination: bool,
     }
 
     impl FakeAppProcessOps {
@@ -2553,6 +2555,7 @@ mod tests {
                 last_processes: Vec::new(),
                 terminations: Vec::new(),
                 sleeps: 0,
+                fail_forced_termination: false,
             }
         }
     }
@@ -2574,6 +2577,12 @@ mod tests {
 
         fn terminate(&mut self, process_ids: &[u32], force: bool) -> AppResult<()> {
             self.terminations.push((process_ids.to_vec(), force));
+            if force && self.fail_forced_termination {
+                return Err(AppError::new(
+                    "APP_EXIT_COMMAND_FAILED",
+                    "scripted forced termination failure",
+                ));
+            }
             Ok(())
         }
 
@@ -2703,5 +2712,40 @@ mod tests {
         assert!(observation.had_processes);
         assert_eq!(ops.terminations.first(), Some(&(vec![10], false)));
         assert!(ops.terminations.iter().skip(1).all(|(_, force)| *force));
+    }
+
+    #[test]
+    fn windows_store_shutdown_observes_whether_force_termination_ran() {
+        let mut graceful = FakeAppProcessOps::new(vec![
+            FakeSnapshot::Processes(vec![ui_process(10)]),
+            FakeSnapshot::Processes(Vec::new()),
+            FakeSnapshot::Processes(Vec::new()),
+        ]);
+        let mut observation = AppExitObservation::default();
+        assert!(quit_codex_app_with_ops_observed(&mut graceful, &mut observation).unwrap());
+        assert!(!observation.forced_termination);
+
+        let mut forced = FakeAppProcessOps::new(vec![
+            FakeSnapshot::Processes(vec![backend_process(20)]),
+            FakeSnapshot::Processes(vec![backend_process(20)]),
+            FakeSnapshot::Processes(Vec::new()),
+            FakeSnapshot::Processes(Vec::new()),
+        ]);
+        let mut observation = AppExitObservation::default();
+        assert!(!quit_codex_app_with_ops_observed(&mut forced, &mut observation).unwrap());
+        assert!(observation.forced_termination);
+    }
+
+    #[test]
+    fn windows_store_shutdown_observes_a_force_termination_that_failed() {
+        let mut ops =
+            FakeAppProcessOps::new(vec![FakeSnapshot::Processes(vec![backend_process(20)])]);
+        ops.fail_forced_termination = true;
+        let mut observation = AppExitObservation::default();
+
+        let error = quit_codex_app_with_ops_observed(&mut ops, &mut observation).unwrap_err();
+
+        assert_eq!(error.error_code, "APP_EXIT_COMMAND_FAILED");
+        assert!(observation.forced_termination);
     }
 }

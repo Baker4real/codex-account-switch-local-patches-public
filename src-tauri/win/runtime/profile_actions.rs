@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 #[cfg(not(test))]
 use tauri_plugin_opener::OpenerExt;
@@ -7,6 +8,7 @@ use tauri_plugin_opener::OpenerExt;
 use crate::errors::{AppError, AppResult};
 use crate::models::ProfileMetadata;
 use crate::platform;
+use crate::platform::hooks::AppExitObservation;
 use crate::shared::codex_app_server::DeviceCodePrompt;
 
 use super::config::sync_root_openai_base_url_for_profile;
@@ -17,12 +19,13 @@ use super::metadata::{
     sync_profile_openai_base_url,
 };
 use super::paths::{
-    get_backup_root, get_codex_home, get_login_runtime_dir, list_profile_dirs,
+    get_backup_root, get_codex_home, get_login_runtime_dir, get_runtime_dir, list_profile_dirs,
     validate_profile_name, ACTIVE_MARKER_FILE,
 };
 #[cfg(not(test))]
 use super::paths::{CONTACT_URL, RELEASES_URL, XIAOHONGSHU_URL};
 use super::profiles::resolve_current_profile;
+use super::restart_log::{append_restart_record, RestartRecord, RestartStage};
 
 const AUTH_TEMPLATE: &str = include_str!("../../../examples/account_backup/demo/auth.json.example");
 
@@ -47,31 +50,52 @@ pub fn open_codex_app() -> AppResult<String> {
 }
 
 fn restart_after_verified_exit(
+    stage: &mut RestartStage,
     mut verify_exit: impl FnMut() -> AppResult<()>,
     mut launch: impl FnMut() -> AppResult<String>,
     mut verify_start: impl FnMut() -> AppResult<()>,
 ) -> AppResult<String> {
+    *stage = RestartStage::Exit;
     verify_exit()?;
+    *stage = RestartStage::Launch;
     let path = launch().map_err(|error| AppError::new("APP_RELAUNCH_FAILED", error.message))?;
+    *stage = RestartStage::Start;
     verify_start()?;
+    *stage = RestartStage::Done;
     Ok(path)
 }
 
 /// Restart the managed Windows Store Codex app as one serialized lifecycle
 /// operation. The platform hook owns package-scoped discovery and shutdown;
 /// launching is attempted exactly once, and only after a verified stable exit.
+/// Every attempt appends one line to the runtime restart log; the log is
+/// diagnostics only, so a failed write never changes the restart result.
 pub fn restart_codex_app() -> AppResult<String> {
+    let started = Instant::now();
     let codex_home = get_codex_home();
+    let mut stage = RestartStage::Lock;
+    let mut observation = AppExitObservation::default();
+    let result = restart_codex_app_with_home(&codex_home, &mut stage, &mut observation);
+    let record = RestartRecord::new(stage, observation, &result, started.elapsed());
+    let _ = append_restart_record(&get_runtime_dir(Some(&codex_home)), &record);
+    result
+}
+
+fn restart_codex_app_with_home(
+    codex_home: &Path,
+    stage: &mut RestartStage,
+    observation: &mut AppExitObservation,
+) -> AppResult<String> {
     let _lock = crate::shared::process_lock::acquire_process_lock(
-        Some(&codex_home),
+        Some(codex_home),
         "RESTART_BUSY",
         "Another profile or Codex lifecycle operation is already in progress.",
     )?;
     let hooks = platform::current_hooks();
-    let mut observation = crate::platform::hooks::AppExitObservation::default();
     restart_after_verified_exit(
-        || hooks.quit_codex_app_and_observe(&mut observation),
-        || hooks.open_or_activate_codex_app(Some(&codex_home)),
+        stage,
+        || hooks.quit_codex_app_and_observe(&mut *observation),
+        || hooks.open_or_activate_codex_app(Some(codex_home)),
         super::process::wait_for_codex_app_start,
     )
 }
@@ -499,6 +523,7 @@ mod tests {
     use super::{
         add_profile, clear_profile_account, delete_profile,
         rename_profile_with_home, restart_after_verified_exit, update_profile_base_url, AppError,
+        RestartStage,
     };
     use crate::models::ProfileMetadata;
     use crate::windows::env_guard;
@@ -828,9 +853,11 @@ mod tests {
 
     #[test]
     fn restart_launches_exactly_once_after_verified_exit() {
+        let mut stage = RestartStage::Lock;
         let mut exits = 0;
         let mut launches = 0;
         let result = restart_after_verified_exit(
+            &mut stage,
             || {
                 exits += 1;
                 Ok(())
@@ -846,12 +873,15 @@ mod tests {
         assert_eq!(exits, 1);
         assert_eq!(launches, 1);
         assert!(result.starts_with("shell:AppsFolder"));
+        assert_eq!(stage, RestartStage::Done);
     }
 
     #[test]
     fn restart_never_launches_when_verified_exit_fails() {
+        let mut stage = RestartStage::Lock;
         let mut launches = 0;
         let error = restart_after_verified_exit(
+            &mut stage,
             || Err(AppError::new("APP_EXIT_FAILED", "still running")),
             || {
                 launches += 1;
@@ -863,12 +893,15 @@ mod tests {
 
         assert_eq!(error.error_code, "APP_EXIT_FAILED");
         assert_eq!(launches, 0);
+        assert_eq!(stage, RestartStage::Exit);
     }
 
     #[test]
     fn restart_reports_launch_failure_explicitly_without_retrying() {
+        let mut stage = RestartStage::Lock;
         let mut launches = 0;
         let error = restart_after_verified_exit(
+            &mut stage,
             || Ok(()),
             || {
                 launches += 1;
@@ -881,13 +914,16 @@ mod tests {
         assert_eq!(launches, 1);
         assert_eq!(error.error_code, "APP_RELAUNCH_FAILED");
         assert_eq!(error.message, "explorer spawn failed");
+        assert_eq!(stage, RestartStage::Launch);
     }
 
     #[test]
     fn restart_reports_failure_when_managed_store_process_never_appears() {
+        let mut stage = RestartStage::Lock;
         let mut launches = 0;
         let mut start_checks = 0;
         let error = restart_after_verified_exit(
+            &mut stage,
             || Ok(()),
             || {
                 launches += 1;
@@ -903,5 +939,6 @@ mod tests {
         assert_eq!(launches, 1);
         assert_eq!(start_checks, 1);
         assert_eq!(error.error_code, "APP_RELAUNCH_FAILED");
+        assert_eq!(stage, RestartStage::Start);
     }
 }

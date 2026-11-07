@@ -444,6 +444,7 @@ mod tests {
             AppExitObservation {
                 app_was_running,
                 had_processes,
+                ..AppExitObservation::default()
             }
         }
 

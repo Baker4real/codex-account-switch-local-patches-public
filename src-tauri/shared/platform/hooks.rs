@@ -8,6 +8,8 @@ use crate::shared::process_lock::ProcessLockGuard;
 pub struct AppExitObservation {
     pub app_was_running: bool,
     pub had_processes: bool,
+    /// Set as soon as a package process is force-terminated, even when that call fails.
+    pub forced_termination: bool,
 }
 
 pub trait PlatformHooks: Send + Sync {
