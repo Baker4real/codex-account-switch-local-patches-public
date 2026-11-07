@@ -22,6 +22,7 @@
     "tauri:build": "npm run tauri:build:windows",
     "tauri:build:windows": "npm run version:sync:release && tauri build --target x86_64-pc-windows-msvc",
     "deploy:windows:remote-desktop": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/deploy-remote-windows-desktop.ps1",
+    "install:windows:local": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/install-local-windows.ps1",
     "tauri:build:portable": "npm run tauri:build:windows:portable",
     "tauri:build:windows:portable": "npm run version:sync && node scripts/tauri-windows-msvc-build.mjs"
   },

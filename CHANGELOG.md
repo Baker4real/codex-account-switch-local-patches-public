@@ -9,6 +9,7 @@ intent: "Changelog"
 
 ## Unreleased
 
+- 本机替换安装版新增 `npm run install:windows:local`：同一构建的 `codex_switch.exe`、x64 `WebView2Loader.dll` 和已存在的 runtime CLI（`account_backup\windows\codex_switch_cli.exe`，「重启 Codex.lnk」与 `codex` shim 运行的就是它）作为一套替换；先备份并核对备份哈希，任一目标正在运行时直接拒绝、不结束进程，复制后核对 SHA-256，任一步失败整套恢复，输出含源码 commit 与工作树是否干净的 JSON。此前只换 exe 和 DLL，runtime CLI 会停在旧构建。远端桌面部署同样覆盖远端存在的 runtime CLI（运行中则整次拒绝、不做任何改动）；部署模式必须提供 `-TransferLedgerScript`（可配 `-PythonPath`），每次 `scp` 计时并按 ssh-transfer-ledger 状态合同记账；证据新增 `sourceCommit`、`sourceTreeClean` 和回读校验 `readbackMatches`，回读不一致时以非零退出；超过 8000 字符的远端命令在本地直接拒绝，避免远端 cmd.exe 截断。
 - 修复「重启 Codex」与账号切换偶发报 `APP_EXIT_COMMAND_FAILED`（`Failed to terminate verified Codex Store process <pid>: 5`）的问题：强制结束阶段会对已在退出中的包内进程（上一轮已结束，或随 Electron 主进程一起退出）再调 `TerminateProcess`，Windows 对这种进程固定返回 `ERROR_ACCESS_DENIED`；原逻辑只做 0 ms 检查，进程还在收尾就判失败并中止重启。现在最多等 3 秒确认它退出，退出即算成功，仍未退出才按原错误码报错；正常关闭流程和包身份校验不变。
 - 仓库迁到公开的 `Baker4real/codex-account-switch-local-patches-public`：应用里打开仓库主页和 Releases 页的入口、更新检查返回的发布页链接、README 的 Releases 链接和 issue 跟踪都改指新仓库。旧私有仓库归档只读，保留 #1–#25 历史 issue。迁移改写了本地补丁提交，SHA 已变；旧 clone 需把 `private` 远端改到新仓库，再用 `git reset --keep private/main` 对齐。
 - 发布卫生检查（CI 的 `npm run check:windows-release-hygiene`）改为扫描全部受跟踪文本文件里的 Tailscale/CGNAT 与 RFC 1918 地址和非示例邮箱（GitHub noreply、noreply 发件人放行，网段基址不算），失败信息只输出遮掩后的值，公开 CI 日志里不再出现原值；原先只查 `scripts/` 下 `user@私网地址` 的规则并入这项检查。

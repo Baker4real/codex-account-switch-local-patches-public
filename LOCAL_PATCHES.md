@@ -60,36 +60,34 @@ npm run tauri:build:windows:portable
   `src-tauri\target\x86_64-pc-windows-msvc\release\build\webview2-com-sys-*\out\x64\WebView2Loader.dll`
   取匹配的 x64 loader。
 
-替换本机安装版时，只复制这两个文件到安装目录：
-
-```powershell
-$repo = if ($env:CODEX_SWITCH_REPO) { $env:CODEX_SWITCH_REPO } else { (Get-Location).Path }
-$release = Join-Path $repo 'src-tauri\target\x86_64-pc-windows-msvc\release'
-$install = $env:CODEX_SWITCH_INSTALL_DIR
-if (-not $install) { throw 'Set CODEX_SWITCH_INSTALL_DIR to the installed Codex Switch directory.' }
-Copy-Item -LiteralPath "$release\codex_switch.exe" -Destination "$install\codex_switch.exe" -Force
-$loader = Get-ChildItem -LiteralPath "$release\build" -Recurse -Filter 'WebView2Loader.dll' |
-  Where-Object { $_.FullName -like '*\out\x64\WebView2Loader.dll' } |
-  Select-Object -First 1
-Copy-Item -LiteralPath $loader.FullName -Destination "$install\WebView2Loader.dll" -Force
-```
+替换本机安装版用 `npm run install:windows:local -- -InstallDir '<安装目录>'`（也可设
+`CODEX_SWITCH_INSTALL_DIR`；runtime CLI 位置取 `-CodexHome` 或 `CODEX_HOME`，缺省
+`%USERPROFILE%\.codex`）。替换集合是安装目录里的 `codex_switch.exe` 与匹配的 x64
+`WebView2Loader.dll`，再加上存在时的 runtime CLI
+`%CODEX_HOME%\account_backup\windows\codex_switch_cli.exe`：「重启 Codex.lnk」和 `codex` shim
+运行的是这份副本，只换安装目录会让它们停在旧构建。脚本先把整套备份到
+`<安装目录>\backup\deploy-<时间戳>`，任一复制或哈希校验失败就整套恢复；目标路径上有进程在运行
+时直接拒绝，不替你结束进程。输出 JSON 记录各文件新旧哈希、备份目录和源码提交号。
 
 远端同步不是每次构建或替换的硬性完成条件（2026-09-18 owner 裁定）；同构建
-loader 与本机安装校验完成即视为本次发布完成，远端按需另行同步。需要把同一份
-`codex_switch.exe` 和匹配的 x64 `WebView2Loader.dll` 同步到已配置的远端 Windows
-安装目录时，按下面的部署合同执行。远端桌面入口可能是快捷方式，不是 exe 本体；必须先实时解析 `.lnk` 的
-`TargetPath` 和 `WorkingDirectory`，再替换目标目录里的 `codex_switch.exe` 与
-`WebView2Loader.dll`。不要把文件直接复制到 `.lnk` 路径上，也不要只复制 exe。
-替换前停止远端正在运行的 `codex_switch` 进程，替换后校验远端目标文件 SHA-256
-与本机构建产物一致。当前维护设备的目标、路径和认证配置快照见
+loader 与本机安装校验完成即视为本次发布完成，远端按需另行同步。需要把同一份构建同步到
+已配置的远端 Windows 主机时，按下面的部署合同执行。远端桌面入口可能是快捷方式，不是 exe
+本体；必须先实时解析 `.lnk` 的 `TargetPath` 和 `WorkingDirectory`，再替换目标目录里的
+`codex_switch.exe` 与 `WebView2Loader.dll`；远端存在 runtime CLI
+（`%CODEX_HOME%\account_backup\windows\codex_switch_cli.exe`）时用同一份 exe 一并替换。不要把
+文件直接复制到 `.lnk` 路径上，也不要只复制 exe。替换前停止远端正在运行的 `codex_switch`
+进程；runtime CLI 有进程在运行（shim 包着的 codex 会话）时，在改动任何文件前拒绝。替换后
+校验远端目标文件 SHA-256 与本机构建产物一致。当前维护设备的目标、路径和认证配置快照见
 [`docs/environments/windows-dual-host.md`](docs/environments/windows-dual-host.md)；快照
 只用于恢复默认值，执行部署时仍以 `-InspectOnly` 的实时解析结果为准。
 
-远端桌面覆盖入口使用显式参数；下面是通用形状，尖括号内容必须替换为真实值：
+远端桌面覆盖入口使用显式参数；下面是通用形状，尖括号内容必须替换为真实值。`npm run`
+与脚本参数之间只写一个 `--`：npm 12 下写成 `-- --` 会让 pwsh 报
+`Missing an argument for parameter`。
 
 ```powershell
-npm run deploy:windows:remote-desktop -- -- -RemoteTarget '<user>@<host>' -RemoteDesktopLink '<remote-desktop-link>' -IdentityFile '<direction-private-key>' -KnownHostsPath '<direction-known-hosts>' -EvidenceRoot '<local-evidence-root>' -InspectOnly
-npm run deploy:windows:remote-desktop -- -- -RemoteTarget '<user>@<host>' -RemoteDesktopLink '<remote-desktop-link>' -IdentityFile '<direction-private-key>' -KnownHostsPath '<direction-known-hosts>' -RemoteStageRoot '<remote-stage-root>' -EvidenceRoot '<local-evidence-root>'
+npm run deploy:windows:remote-desktop -- -RemoteTarget '<user>@<host>' -RemoteDesktopLink '<remote-desktop-link>' -IdentityFile '<direction-private-key>' -KnownHostsPath '<direction-known-hosts>' -EvidenceRoot '<local-evidence-root>' -InspectOnly
+npm run deploy:windows:remote-desktop -- -RemoteTarget '<user>@<host>' -RemoteDesktopLink '<remote-desktop-link>' -IdentityFile '<direction-private-key>' -KnownHostsPath '<direction-known-hosts>' -RemoteStageRoot '<remote-stage-root>' -EvidenceRoot '<local-evidence-root>' -TransferLedgerScript '<record_transfer_attempt.py>' -PythonPath '<python.exe>'
 ```
 
 - `RemoteTarget` 与 `RemoteDesktopLink` 对 inspect 和 deploy 都是必填项，可分别由
@@ -107,25 +105,36 @@ npm run deploy:windows:remote-desktop -- -- -RemoteTarget '<user>@<host>' -Remot
 - `EvidenceRoot` 必须显式提供：`-EvidenceRoot` 参数或
   `CODEX_SWITCH_DEPLOY_EVIDENCE_ROOT` 环境变量；两者都缺失时脚本直接报错。脚本不依赖
   仓库内 `.scratch`，也不再从 `CODEX_HOME` 派生部署证据 fallback。
+- `TransferLedgerScript` 只有正式 deploy 必填（`-TransferLedgerScript` 或
+  `CODEX_SWITCH_TRANSFER_LEDGER_SCRIPT`），指向 ssh-transfer-ledger skill 的
+  `record_transfer_attempt.py`；解释器取 `-PythonPath` 或 `CODEX_SWITCH_PYTHON`，缺省为 PATH
+  中的 `python`。脚本先跑账本 preflight，每次 `scp` 都计时（含 SSH 握手），上传后用一次只读
+  探针回读 staging 各文件的长度和 SHA-256，按账本状态合同记入运行目录的
+  `transfer-attempts.json`；任一上传不是 `succeeded` 就在替换前停下。
+- 发往远端的命令行超过 8000 字符时在连接前拒绝：远端 OpenSSH 默认 shell 是 cmd.exe 时，
+  超过 8191 字符的命令会被截断，略超时还没有明确报错。
 - 设备专属默认值不得复制到通用部署契约；当前维护设备的可复制命令见
   `docs/environments/windows-dual-host.md`。
 - 脚本先从
   `src-tauri\target\x86_64-pc-windows-msvc\release\codex_switch.exe`
   和 `release\build\webview2-com-sys-*\out\x64\WebView2Loader.dll`
   读取本机构建产物并计算 SHA-256。
-- `-InspectOnly` 只解析远端快捷方式和当前哈希，不上传、不覆盖，也不要求
-  `RemoteStageRoot`；正式执行会
+- `-InspectOnly` 只解析远端快捷方式、当前哈希和 runtime CLI 的路径与哈希，不上传、不覆盖，
+  也不要求 `RemoteStageRoot`；正式执行会
   上传到 `-RemoteStageRoot`（默认读取 `CODEX_REMOTE_STAGE_ROOT`）下的时间戳目录，
   由远端脚本备份旧文件，只停止可执行路径等于快捷方式 `TargetPath` 的
-  `codex_switch` 进程，覆盖 exe+dll 并复核哈希；其他目录中的同名进程不受影响。
+  `codex_switch` 进程，覆盖 exe、dll 和存在的 runtime CLI 并复核哈希；其他目录中的同名进程
+  不受影响。
 - 远端替换开始后，如任一复制或哈希校验失败，脚本会自动用部署前备份恢复
-  `codex_switch.exe` 与 `WebView2Loader.dll`，避免目标目录停留在混合版本。
+  `codex_switch.exe`、`WebView2Loader.dll` 和 runtime CLI，避免停留在混合版本。
 - 有效 evidence 根只取显式通道：`-EvidenceRoot` 参数或
   `CODEX_SWITCH_DEPLOY_EVIDENCE_ROOT` 环境变量，两者都缺失时脚本明确报错，
   不再回退到任何本机默认路径。本机建议把 `CODEX_SWITCH_DEPLOY_EVIDENCE_ROOT`
   设为 `D:\agents\run-evidence\codex-account-switch`。每次运行的 stdout/stderr、
   inspect 和 deploy JSON 会写入其下的 `remote-desktop-deploy-*`
-  目录，用于事后追踪和回滚定位。
+  目录，用于事后追踪和回滚定位；同目录还有 `transfer-attempts.json`、`stage-probe.json`
+  和 `deploy-summary.json`。后者记录 `sourceCommit`、`sourceTreeClean`（部署时检出的提交和
+  已跟踪文件是否干净）与独立回读结果 `readbackMatches`；回读与本机构建不一致时脚本非零退出。
 
 `npm run test:rust:windows-gnu` 只用于当前 `rustc` host 是
 `x86_64-pc-windows-gnu` 的 GNU/MinGW 链接路径诊断；它不是替换安装版的主构建路径。

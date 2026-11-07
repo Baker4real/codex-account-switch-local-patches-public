@@ -9,6 +9,8 @@ param(
     [string]$KnownHostsPath,
     [string]$IdentityFile,
     [string]$RemotePowerShellPath = $env:CODEX_SWITCH_REMOTE_POWERSHELL_PATH,
+    [string]$TransferLedgerScript = $env:CODEX_SWITCH_TRANSFER_LEDGER_SCRIPT,
+    [string]$PythonPath = $env:CODEX_SWITCH_PYTHON,
     [switch]$InspectOnly
 )
 
@@ -23,8 +25,39 @@ if ([string]::IsNullOrWhiteSpace($RemotePowerShellPath)) {
     $RemotePowerShellPath = 'pwsh.exe'
 }
 
+if ([string]::IsNullOrWhiteSpace($PythonPath)) {
+    $PythonPath = 'python'
+}
+
+# A remote whose OpenSSH default shell is cmd.exe truncates command lines past
+# 8191 characters, and slightly-over commands fail without a clear error.
+$MaxRemoteCommandLength = 8000
+
+# CODEX_HOME as the remote user's shortcuts and shim see it. The runtime CLI
+# there is what the desktop restart shortcut and the codex shim run.
+$RemoteRuntimeCliResolver = @'
+$codexHome = @($env:CODEX_HOME, [Environment]::GetEnvironmentVariable('CODEX_HOME', 'User')) | Where-Object { $_ } | Select-Object -First 1
+if (-not $codexHome) { $codexHome = Join-Path $env:USERPROFILE '.codex' }
+$runtimeCli = Join-Path $codexHome 'account_backup\windows\codex_switch_cli.exe'
+'@
+
 function Resolve-RepoRoot {
     return (Split-Path -Parent $PSScriptRoot)
+}
+
+function Get-SourceRevision {
+    param([string]$Root)
+
+    $PSNativeCommandUseErrorActionPreference = $false
+    $commit = git -C $Root rev-parse HEAD 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        return [pscustomobject]@{ commit = $null; treeClean = $null }
+    }
+    $changes = git -C $Root status --porcelain --untracked-files=no 2>$null
+    [pscustomobject]@{
+        commit = "$commit".Trim()
+        treeClean = if ($LASTEXITCODE -eq 0) { -not $changes } else { $null }
+    }
 }
 
 function Quote-PSLiteral {
@@ -94,7 +127,7 @@ function Resolve-ReleaseArtifacts {
     }
 }
 
-function Invoke-CheckedProcess {
+function Invoke-CapturedProcess {
     param(
         [Parameter(Mandatory = $true)]
         [string]$FileName,
@@ -139,12 +172,33 @@ function Invoke-CheckedProcess {
         [IO.File]::WriteAllText($ErrFile, $stderr, [Text.UTF8Encoding]::new($false))
     }
 
-    if ($process.ExitCode -ne 0) {
-        $detail = if ($stderr) { $stderr } else { $stdout }
-        throw "$FileName failed with exit code $($process.ExitCode). $detail"
+    [pscustomobject]@{
+        ExitCode = $process.ExitCode
+        Stdout = $stdout
+        Stderr = $stderr
+    }
+}
+
+function Invoke-CheckedProcess {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$FileName,
+
+        [Parameter(Mandatory = $true)]
+        [string[]]$Arguments,
+
+        [string]$OutFile,
+
+        [string]$ErrFile
+    )
+
+    $result = Invoke-CapturedProcess -FileName $FileName -Arguments $Arguments -OutFile $OutFile -ErrFile $ErrFile
+    if ($result.ExitCode -ne 0) {
+        $detail = if ($result.Stderr) { $result.Stderr } else { $result.Stdout }
+        throw "$FileName failed with exit code $($result.ExitCode). $detail"
     }
 
-    return $stdout
+    return $result.Stdout
 }
 
 function Get-SshBaseArgs {
@@ -214,11 +268,15 @@ $Command
 [Console]::Out.Write([Convert]::ToBase64String(`$payload))
 "@
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($transportCommand))
+    $remoteCommand = Get-RemotePowerShellCommand -PowerShellPath $RemotePowerShellPath -EncodedCommand $encoded
+    if ($remoteCommand.Length -gt $MaxRemoteCommandLength) {
+        throw "Remote command is $($remoteCommand.Length) characters; keep it at most $MaxRemoteCommandLength so cmd.exe on the remote cannot truncate it."
+    }
     $arguments = @()
     $arguments += Get-SshBaseArgs -KnownHosts $KnownHosts -Identity $IdentityFile
     $arguments += @(
         $RemoteTarget,
-        (Get-RemotePowerShellCommand -PowerShellPath $RemotePowerShellPath -EncodedCommand $encoded)
+        $remoteCommand
     )
 
     $encodedStdout = Invoke-CheckedProcess -FileName (Get-Command ssh).Source -Arguments $arguments -ErrFile $ErrFile
@@ -240,7 +298,7 @@ $Command
     return $stdout
 }
 
-function Copy-ToRemote {
+function Invoke-TimedScp {
     param(
         [Parameter(Mandatory = $true)]
         [string]$LocalPath,
@@ -265,7 +323,133 @@ function Copy-ToRemote {
         "${RemoteTarget}:$(ConvertTo-ScpRemotePath -Path $RemotePath)"
     )
 
-    Invoke-CheckedProcess -FileName (Get-Command scp).Source -Arguments $arguments -OutFile $OutFile -ErrFile $ErrFile | Out-Null
+    # The transfer ledger times the whole scp process, SSH handshake included.
+    # A process that never starts keeps a null exit code.
+    $exitCode = $null
+    $stopwatch = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        $exitCode = (Invoke-CapturedProcess -FileName (Get-Command scp).Source -Arguments $arguments -OutFile $OutFile -ErrFile $ErrFile).ExitCode
+    } catch {
+        [IO.File]::WriteAllText($ErrFile, $_.Exception.Message, [Text.UTF8Encoding]::new($false))
+    } finally {
+        $stopwatch.Stop()
+    }
+
+    [pscustomobject]@{
+        ExitCode = $exitCode
+        ElapsedSeconds = $stopwatch.Elapsed.TotalSeconds
+    }
+}
+
+function Get-StagedFileProbe {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string[]]$Paths,
+
+        [Parameter(Mandatory = $true)]
+        [string]$OutFile,
+
+        [Parameter(Mandatory = $true)]
+        [string]$ErrFile,
+
+        [Parameter(Mandatory = $true)]
+        [string]$KnownHosts
+    )
+
+    $pathList = ($Paths | ForEach-Object { Quote-PSLiteral -Value $_ }) -join ', '
+    $command = @"
+`$ErrorActionPreference = 'Stop'
+@(foreach (`$path in @($pathList)) {
+    `$exists = Test-Path -LiteralPath `$path -PathType Leaf
+    [pscustomobject]@{
+        path = `$path
+        exists = `$exists
+        length = if (`$exists) { (Get-Item -LiteralPath `$path).Length } else { 0 }
+        hash = if (`$exists) { (Get-FileHash -Algorithm SHA256 -LiteralPath `$path).Hash } else { `$null }
+    }
+}) | ConvertTo-Json -Depth 3 -AsArray
+"@
+
+    # A failed probe leaves every attempt unverified instead of failing the
+    # classification, so the ledger still records what is known.
+    try {
+        $json = Invoke-RemotePowerShell -Command $command -OutFile $OutFile -ErrFile $ErrFile -KnownHosts $KnownHosts
+        return @($json | ConvertFrom-Json)
+    } catch {
+        [IO.File]::AppendAllText($ErrFile, "`n$($_.Exception.Message)", [Text.UTF8Encoding]::new($false))
+        return $null
+    }
+}
+
+function Get-ScpAttemptRecord {
+    param(
+        [Nullable[int]]$ExitCode,
+
+        [Parameter(Mandatory = $true)]
+        [long]$SourceBytes,
+
+        [Parameter(Mandatory = $true)]
+        [string]$SourceHash,
+
+        [AllowNull()]
+        [object]$Remote
+    )
+
+    # Status combinations follow the ssh-transfer-ledger status contract that
+    # record_transfer_attempt.py enforces.
+    if ($ExitCode -eq 0) {
+        if ($null -eq $Remote) {
+            return [pscustomobject]@{ status = 'verification-unavailable'; bytes = $SourceBytes; transferStarted = 'true'; bytesVerified = 'false'; integrityStatus = 'not-checked' }
+        }
+        if ($Remote.exists -and $Remote.hash -eq $SourceHash) {
+            return [pscustomobject]@{ status = 'succeeded'; bytes = $SourceBytes; transferStarted = 'true'; bytesVerified = 'true'; integrityStatus = 'matched' }
+        }
+        return [pscustomobject]@{ status = 'integrity-failed'; bytes = [long]$Remote.length; transferStarted = 'true'; bytesVerified = 'true'; integrityStatus = 'mismatched' }
+    }
+
+    if ($null -eq $Remote) {
+        return [pscustomobject]@{ status = 'failed-bytes-unverified'; bytes = 0; transferStarted = 'unknown'; bytesVerified = 'false'; integrityStatus = 'not-checked' }
+    }
+    if ($Remote.exists -and [long]$Remote.length -gt 0) {
+        return [pscustomobject]@{ status = 'failed'; bytes = [long]$Remote.length; transferStarted = 'true'; bytesVerified = 'true'; integrityStatus = 'not-checked' }
+    }
+    return [pscustomobject]@{ status = 'failed-before-transfer'; bytes = 0; transferStarted = 'false'; bytesVerified = 'true'; integrityStatus = 'not-checked' }
+}
+
+function Add-TransferLedgerAttempt {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Id,
+
+        [Parameter(Mandatory = $true)]
+        [object]$Record,
+
+        [Nullable[int]]$ExitCode,
+
+        [Parameter(Mandatory = $true)]
+        [double]$ElapsedSeconds
+    )
+
+    $arguments = @(
+        $TransferLedgerScript,
+        '--ledger', $ledgerPath,
+        '--id', $Id,
+        '--method', 'scp',
+        '--status', $Record.status,
+        '--bytes', [string]$Record.bytes,
+        '--elapsed-seconds', [string]$ElapsedSeconds,
+        '--transfer-started', $Record.transferStarted,
+        '--bytes-verified', $Record.bytesVerified,
+        '--integrity-status', $Record.integrityStatus
+    )
+    if ($null -ne $ExitCode) {
+        $arguments += @('--exit-code', [string]$ExitCode)
+    }
+
+    $result = Invoke-CapturedProcess -FileName $python -Arguments $arguments
+    if ($result.ExitCode -ne 0) {
+        throw "Transfer ledger rejected attempt ${Id}: $($result.Stderr)"
+    }
 }
 
 function New-InspectCommand {
@@ -292,6 +476,7 @@ if (Test-Path -LiteralPath `$desktopLink) {
 `$workingDirectory = if (`$shortcut) { `$shortcut.WorkingDirectory } else { `$null }
 `$targetDir = if (`$targetPath) { Split-Path -Parent `$targetPath } else { `$null }
 `$loaderPath = if (`$targetDir) { Join-Path `$targetDir 'WebView2Loader.dll' } else { `$null }
+$RemoteRuntimeCliResolver
 [pscustomobject]@{
     computerName = `$env:COMPUTERNAME
     desktopLink = `$desktopLink
@@ -303,6 +488,9 @@ if (Test-Path -LiteralPath `$desktopLink) {
     loaderExists = if (`$loaderPath) { Test-Path -LiteralPath `$loaderPath } else { `$false }
     targetHash = if (`$targetPath -and (Test-Path -LiteralPath `$targetPath)) { (Get-FileHash -Algorithm SHA256 -LiteralPath `$targetPath).Hash } else { `$null }
     loaderHash = if (`$loaderPath -and (Test-Path -LiteralPath `$loaderPath)) { (Get-FileHash -Algorithm SHA256 -LiteralPath `$loaderPath).Hash } else { `$null }
+    runtimeCliPath = `$runtimeCli
+    runtimeCliExists = Test-Path -LiteralPath `$runtimeCli
+    runtimeCliHash = if (Test-Path -LiteralPath `$runtimeCli) { (Get-FileHash -Algorithm SHA256 -LiteralPath `$runtimeCli).Hash } else { `$null }
 } | ConvertTo-Json -Depth 5
 "@
 }
@@ -322,7 +510,10 @@ function Write-RemoteDeployFiles {
         [string]$DesktopLink,
 
         [Parameter(Mandatory = $true)]
-        [string]$Stamp
+        [string]$Stamp,
+
+        [Parameter(Mandatory = $true)]
+        [object]$Revision
     )
 
     $configPath = Join-Path $RunDir 'remote-deploy-config.json'
@@ -334,9 +525,11 @@ function Write-RemoteDeployFiles {
         expectedExeHash = $Artifacts.ExeHash
         expectedLoaderHash = $Artifacts.LoaderHash
         stamp = $Stamp
+        sourceCommit = $Revision.commit
+        sourceTreeClean = $Revision.treeClean
     } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $configPath -Encoding UTF8
 
-    @'
+    $remoteScript = @'
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
@@ -377,18 +570,43 @@ if (-not (Test-Path -LiteralPath $targetExe)) {
 
 $targetDir = Split-Path -Parent $targetExe
 $targetLoader = Join-Path $targetDir 'WebView2Loader.dll'
+
+# The runtime CLI copy runs the restart shortcut and the codex shim. It is
+# replaced with the same exe when present; a running copy (a shim-wrapped
+# codex session) blocks the deployment before anything changes.
+#RUNTIME_CLI_RESOLVER#
+$hasRuntimeCli = Test-Path -LiteralPath $runtimeCli -PathType Leaf
+if ($hasRuntimeCli) {
+    $runtimeCliProcesses = @(
+        Get-Process -Name 'codex_switch_cli' -ErrorAction SilentlyContinue | Where-Object {
+            $runtimePath = $null
+            try { $runtimePath = $_.Path } catch { $runtimePath = $null }
+            $runtimePath -and [string]::Equals($runtimePath, $runtimeCli, [StringComparison]::OrdinalIgnoreCase)
+        }
+    )
+    if ($runtimeCliProcesses.Count -gt 0) {
+        $runtimeIds = ($runtimeCliProcesses | ForEach-Object { $_.Id }) -join ', '
+        throw "Runtime CLI is in use by PID(s) $runtimeIds ($runtimeCli); nothing was changed. Close the codex sessions that run through it and retry."
+    }
+}
+
 $backupDir = Join-Path $targetDir ("backup\deploy-" + $config.stamp)
 New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
 
 $beforeExeHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $targetExe).Hash
 $hadOriginalLoader = Test-Path -LiteralPath $targetLoader
 $beforeLoaderHash = if ($hadOriginalLoader) { (Get-FileHash -Algorithm SHA256 -LiteralPath $targetLoader).Hash } else { $null }
+$beforeRuntimeCliHash = if ($hasRuntimeCli) { (Get-FileHash -Algorithm SHA256 -LiteralPath $runtimeCli).Hash } else { $null }
 $backupExe = Join-Path $backupDir 'codex_switch.exe'
 $backupLoader = Join-Path $backupDir 'WebView2Loader.dll'
+$backupRuntimeCli = Join-Path $backupDir 'codex_switch_cli.exe'
 
 Copy-Item -LiteralPath $targetExe -Destination $backupExe -Force
 if ($hadOriginalLoader) {
     Copy-Item -LiteralPath $targetLoader -Destination $backupLoader -Force
+}
+if ($hasRuntimeCli) {
+    Copy-Item -LiteralPath $runtimeCli -Destination $backupRuntimeCli -Force
 }
 
 function Get-TargetProcesses {
@@ -421,14 +639,22 @@ if ($remainingTargetProcesses.Count -gt 0) {
     throw "Target process still running before deployment copy: PID(s) $remainingIds ($targetExe)"
 }
 
+$afterRuntimeCliHash = $null
 try {
     Copy-Item -LiteralPath $stageExe -Destination $targetExe -Force
     Copy-Item -LiteralPath $stageLoader -Destination $targetLoader -Force
+    if ($hasRuntimeCli) {
+        Copy-Item -LiteralPath $stageExe -Destination $runtimeCli -Force
+    }
 
     $afterExeHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $targetExe).Hash
     $afterLoaderHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $targetLoader).Hash
     if ($afterExeHash -ne $config.expectedExeHash) { throw "Target exe hash mismatch after copy: $afterExeHash" }
     if ($afterLoaderHash -ne $config.expectedLoaderHash) { throw "Target loader hash mismatch after copy: $afterLoaderHash" }
+    if ($hasRuntimeCli) {
+        $afterRuntimeCliHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $runtimeCli).Hash
+        if ($afterRuntimeCliHash -ne $config.expectedExeHash) { throw "Runtime CLI hash mismatch after copy: $afterRuntimeCliHash" }
+    }
 } catch {
     $deployError = $_.Exception.Message
     $rollbackStatus = 'started'
@@ -453,6 +679,14 @@ try {
                 throw "Restored loader hash mismatch: $restoredLoaderHash"
             }
         }
+
+        if ($hasRuntimeCli) {
+            Copy-Item -LiteralPath $backupRuntimeCli -Destination $runtimeCli -Force
+            $restoredRuntimeCliHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $runtimeCli).Hash
+            if ($restoredRuntimeCliHash -ne $beforeRuntimeCliHash) {
+                throw "Restored runtime CLI hash mismatch: $restoredRuntimeCliHash"
+            }
+        }
         $rollbackStatus = 'succeeded'
     } catch {
         $rollbackStatus = "failed: $($_.Exception.Message)"
@@ -473,8 +707,14 @@ try {
     beforeLoaderHash = $beforeLoaderHash
     afterExeHash = $afterExeHash
     afterLoaderHash = $afterLoaderHash
+    runtimeCli = $runtimeCli
+    runtimeCliPresent = $hasRuntimeCli
+    beforeRuntimeCliHash = $beforeRuntimeCliHash
+    afterRuntimeCliHash = $afterRuntimeCliHash
 } | ConvertTo-Json -Depth 8
-'@ | Set-Content -LiteralPath $scriptPath -Encoding UTF8
+'@
+    $remoteScript.Replace('#RUNTIME_CLI_RESOLVER#', $RemoteRuntimeCliResolver) |
+        Set-Content -LiteralPath $scriptPath -Encoding UTF8
 
     [pscustomobject]@{
         ConfigPath = $configPath
@@ -512,6 +752,23 @@ if (-not (Test-Path -LiteralPath $IdentityFile -PathType Leaf)) {
     throw "IdentityFile does not exist: $IdentityFile"
 }
 
+# Every scp of a deployment is recorded in the run's transfer ledger by the
+# ssh-transfer-ledger skill's record_transfer_attempt.py.
+$python = $null
+if (-not $InspectOnly) {
+    if ([string]::IsNullOrWhiteSpace($TransferLedgerScript)) {
+        throw 'TransferLedgerScript is required for deploy. Pass -TransferLedgerScript or set CODEX_SWITCH_TRANSFER_LEDGER_SCRIPT to record_transfer_attempt.py from the ssh-transfer-ledger skill.'
+    }
+    if (-not (Test-Path -LiteralPath $TransferLedgerScript -PathType Leaf)) {
+        throw "TransferLedgerScript does not exist: $TransferLedgerScript"
+    }
+    $python = Get-Command $PythonPath -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1 -ExpandProperty Source
+    if (-not $python) {
+        throw "Python was not found: $PythonPath. Pass -PythonPath or set CODEX_SWITCH_PYTHON."
+    }
+}
+
 $run = New-RunDirectory -Root $EvidenceRoot
 
 $inspectCommand = New-InspectCommand -DesktopLink $RemoteDesktopLink
@@ -530,6 +787,7 @@ if ($InspectOnly) {
 }
 
 $artifacts = Resolve-ReleaseArtifacts -Root $ReleaseRoot -ExplicitLoaderPath $LoaderPath
+$revision = Get-SourceRevision -Root $repoRoot
 $remoteStageDir = ($RemoteStageRoot.TrimEnd([char[]]@('\', '/')) + '\' + $run.Stamp)
 $createStageCommand = @"
 `$ErrorActionPreference = 'Stop'
@@ -539,12 +797,52 @@ New-Item -ItemType Directory -Force -Path $(Quote-PSLiteral -Value $remoteStageD
 
 Invoke-RemotePowerShell -Command $createStageCommand -OutFile (Join-Path $run.Path 'create-stage.stdout.txt') -ErrFile (Join-Path $run.Path 'create-stage.stderr.txt') -KnownHosts $KnownHostsPath | Out-Null
 
-$remoteFiles = Write-RemoteDeployFiles -RunDir $run.Path -StageDir $remoteStageDir -Artifacts $artifacts -DesktopLink $RemoteDesktopLink -Stamp $run.Stamp
+$remoteFiles = Write-RemoteDeployFiles -RunDir $run.Path -StageDir $remoteStageDir -Artifacts $artifacts -DesktopLink $RemoteDesktopLink -Stamp $run.Stamp -Revision $revision
 
-Copy-ToRemote -LocalPath $artifacts.ExePath -RemotePath (Join-Path $remoteStageDir 'codex_switch.exe') -OutFile (Join-Path $run.Path 'copy-exe.stdout.txt') -ErrFile (Join-Path $run.Path 'copy-exe.stderr.txt') -KnownHosts $KnownHostsPath
-Copy-ToRemote -LocalPath $artifacts.LoaderPath -RemotePath (Join-Path $remoteStageDir 'WebView2Loader.dll') -OutFile (Join-Path $run.Path 'copy-loader.stdout.txt') -ErrFile (Join-Path $run.Path 'copy-loader.stderr.txt') -KnownHosts $KnownHostsPath
-Copy-ToRemote -LocalPath $remoteFiles.ConfigPath -RemotePath (Join-Path $remoteStageDir 'remote-deploy-config.json') -OutFile (Join-Path $run.Path 'copy-config.stdout.txt') -ErrFile (Join-Path $run.Path 'copy-config.stderr.txt') -KnownHosts $KnownHostsPath
-Copy-ToRemote -LocalPath $remoteFiles.ScriptPath -RemotePath (Join-Path $remoteStageDir 'remote-deploy-codex-switch.ps1') -OutFile (Join-Path $run.Path 'copy-script.stdout.txt') -ErrFile (Join-Path $run.Path 'copy-script.stderr.txt') -KnownHosts $KnownHostsPath
+$ledgerPath = Join-Path $run.Path 'transfer-attempts.json'
+$ledgerPreflight = Invoke-CapturedProcess -FileName $python -Arguments @($TransferLedgerScript, '--preflight', '--ledger', $ledgerPath, '--method', 'scp')
+if ($ledgerPreflight.ExitCode -ne 0) {
+    throw "Transfer ledger preflight failed: $($ledgerPreflight.Stderr)"
+}
+
+$uploads = @(
+    [pscustomobject]@{ Name = 'exe'; LocalPath = $artifacts.ExePath; RemoteName = 'codex_switch.exe' }
+    [pscustomobject]@{ Name = 'loader'; LocalPath = $artifacts.LoaderPath; RemoteName = 'WebView2Loader.dll' }
+    [pscustomobject]@{ Name = 'config'; LocalPath = $remoteFiles.ConfigPath; RemoteName = 'remote-deploy-config.json' }
+    [pscustomobject]@{ Name = 'script'; LocalPath = $remoteFiles.ScriptPath; RemoteName = 'remote-deploy-codex-switch.ps1' }
+)
+$attempted = [Collections.Generic.List[object]]::new()
+foreach ($upload in $uploads) {
+    $remotePath = Join-Path $remoteStageDir $upload.RemoteName
+    $timing = Invoke-TimedScp -LocalPath $upload.LocalPath -RemotePath $remotePath -OutFile (Join-Path $run.Path "copy-$($upload.Name).stdout.txt") -ErrFile (Join-Path $run.Path "copy-$($upload.Name).stderr.txt") -KnownHosts $KnownHostsPath
+    $attempted.Add([pscustomobject]@{
+            Name = $upload.Name
+            RemotePath = $remotePath
+            SourceBytes = (Get-Item -LiteralPath $upload.LocalPath).Length
+            SourceHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $upload.LocalPath).Hash
+            ExitCode = $timing.ExitCode
+            ElapsedSeconds = $timing.ElapsedSeconds
+        })
+    if ($timing.ExitCode -ne 0) {
+        break
+    }
+}
+
+$stagedProbe = Get-StagedFileProbe -Paths @($attempted | ForEach-Object { $_.RemotePath }) -OutFile (Join-Path $run.Path 'stage-probe.json') -ErrFile (Join-Path $run.Path 'stage-probe.stderr.txt') -KnownHosts $KnownHostsPath
+$failedUploads = @(foreach ($attempt in $attempted) {
+        $remote = $null
+        if ($stagedProbe) {
+            $remote = $stagedProbe | Where-Object { $_.path -eq $attempt.RemotePath } | Select-Object -First 1
+        }
+        $record = Get-ScpAttemptRecord -ExitCode $attempt.ExitCode -SourceBytes $attempt.SourceBytes -SourceHash $attempt.SourceHash -Remote $remote
+        Add-TransferLedgerAttempt -Id "$($run.Stamp)-$($attempt.Name)" -Record $record -ExitCode $attempt.ExitCode -ElapsedSeconds $attempt.ElapsedSeconds
+        if ($record.status -ne 'succeeded') {
+            "$($attempt.Name)=$($record.status)"
+        }
+    })
+if ($failedUploads.Count -gt 0 -or $attempted.Count -lt $uploads.Count) {
+    throw "Upload to the remote stage failed ($($failedUploads -join ', ')); nothing on the remote was replaced. Ledger: $ledgerPath"
+}
 
 $deployCommand = "& $(Quote-PSLiteral -Value (Join-Path $remoteStageDir 'remote-deploy-codex-switch.ps1'))"
 $deployResultPath = Join-Path $run.Path 'deploy-result.json'
@@ -554,16 +852,32 @@ $deployResult = Invoke-RemotePowerShell -Command $deployCommand -OutFile $deploy
 $inspectAfterPath = Join-Path $run.Path 'inspect-after.json'
 $inspectAfterErrPath = Join-Path $run.Path 'inspect-after.stderr.txt'
 $inspectAfter = Invoke-RemotePowerShell -Command $inspectCommand -OutFile $inspectAfterPath -ErrFile $inspectAfterErrPath -KnownHosts $KnownHostsPath
+$inspectAfterObject = $inspectAfter | ConvertFrom-Json
 
-[pscustomobject]@{
+# Independent readback: every file of the set must now hold this build.
+$readbackMatches = $inspectAfterObject.targetHash -eq $artifacts.ExeHash -and
+    $inspectAfterObject.loaderHash -eq $artifacts.LoaderHash -and
+    (-not $inspectAfterObject.runtimeCliExists -or $inspectAfterObject.runtimeCliHash -eq $artifacts.ExeHash)
+
+$summaryJson = [pscustomobject]@{
     mode = 'deploy'
     evidenceDir = $run.Path
     remoteTarget = $RemoteTarget
+    sourceCommit = $revision.commit
+    sourceTreeClean = $revision.treeClean
     localExe = $artifacts.ExePath
     localLoader = $artifacts.LoaderPath
     localExeHash = $artifacts.ExeHash
     localLoaderHash = $artifacts.LoaderHash
+    transferLedger = $ledgerPath
+    readbackMatches = $readbackMatches
     inspectBefore = ($inspectBefore | ConvertFrom-Json)
     deploy = ($deployResult | ConvertFrom-Json)
-    inspectAfter = ($inspectAfter | ConvertFrom-Json)
+    inspectAfter = $inspectAfterObject
 } | ConvertTo-Json -Depth 10
+[IO.File]::WriteAllText((Join-Path $run.Path 'deploy-summary.json'), $summaryJson, [Text.UTF8Encoding]::new($false))
+$summaryJson
+
+if (-not $readbackMatches) {
+    throw "Post-deploy readback does not match the local build; see $inspectAfterPath."
+}

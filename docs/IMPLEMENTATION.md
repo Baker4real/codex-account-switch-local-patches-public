@@ -140,13 +140,17 @@ npm run build
 npm run tauri:build:windows:portable
 ```
 
-构建脚本会确认 `rustc -vV` 的 host 为 `x86_64-pc-windows-msvc`。替换时必须把同一构建
-的 `codex_switch.exe` 和匹配的 x64 `WebView2Loader.dll` 一起写入安装目录；loader 通常
-位于 `target\x86_64-pc-windows-msvc\release\build\webview2-com-sys-*\out\x64\`。
+构建脚本会确认 `rustc -vV` 的 host 为 `x86_64-pc-windows-msvc`。替换安装版用
+`npm run install:windows:local`：同一构建的 `codex_switch.exe` 和匹配的 x64
+`WebView2Loader.dll` 一起写入安装目录，存在时同时覆盖 runtime CLI
+`%CODEX_HOME%\account_backup\windows\codex_switch_cli.exe`（「重启 Codex.lnk」与 shim 运行它），
+失败整套恢复；loader 通常位于
+`target\x86_64-pc-windows-msvc\release\build\webview2-com-sys-*\out\x64\`。
 
 远端桌面入口可能是 `.lnk` 而非 exe。部署必须先以 `-InspectOnly` 解析实时 `TargetPath`
-和 `WorkingDirectory`，确认旧哈希后再把 exe + loader 上传到目标目录。正式替换只停止
-路径等于目标的 `codex_switch` 进程；复制或哈希校验失败会恢复部署前的成对备份。通用参数
+和 `WorkingDirectory`，确认旧哈希后再把 exe + loader 上传到 staging，替换目标目录里的两份
+文件和远端存在的 runtime CLI。正式替换只停止路径等于目标的 `codex_switch` 进程，runtime CLI
+在运行时整次拒绝；复制或哈希校验失败会恢复部署前的整套备份，每次 `scp` 记入传输账本。通用参数
 契约和回滚细节见 [`LOCAL_PATCHES.md`](../LOCAL_PATCHES.md)，设备快照见
 [`windows-dual-host.md`](environments/windows-dual-host.md)。
 
