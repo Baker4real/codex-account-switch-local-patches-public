@@ -1340,20 +1340,33 @@ fn request_codex_app_exit(process_ids: &[u32], force: bool) -> AppResult<()> {
             continue;
         }
 
-        let exit_code = u32::from(force);
-        if unsafe { TerminateProcess(process.0, exit_code) } == 0 {
-            let error = unsafe { GetLastError() };
-            if unsafe { WaitForSingleObject(process.0, 0) } != WAIT_OBJECT_0 {
-                return Err(AppError::new(
-                    "APP_EXIT_COMMAND_FAILED",
-                    format!(
-                        "Failed to terminate verified Codex Store process {process_id}: {error}"
-                    ),
-                ));
-            }
-        }
+        terminate_verified_process(process.0, *process_id)?;
     }
     Ok(())
+}
+
+/// `TerminateProcess` only starts termination. Calling it again on a process
+/// whose exit is already in flight (killed by an earlier force pass, or
+/// exiting along with the Electron main process) fails with
+/// `ERROR_ACCESS_DENIED`, and the handle is signaled only after the process
+/// has finished running down its pending I/O. Give such an exit this long
+/// before treating the failure as real.
+#[cfg(target_os = "windows")]
+const IN_FLIGHT_EXIT_WAIT_MS: u32 = 3_000;
+
+#[cfg(target_os = "windows")]
+fn terminate_verified_process(process: HANDLE, process_id: u32) -> AppResult<()> {
+    if unsafe { TerminateProcess(process, 1) } != 0 {
+        return Ok(());
+    }
+    let error = unsafe { GetLastError() };
+    if unsafe { WaitForSingleObject(process, IN_FLIGHT_EXIT_WAIT_MS) } == WAIT_OBJECT_0 {
+        return Ok(());
+    }
+    Err(AppError::new(
+        "APP_EXIT_COMMAND_FAILED",
+        format!("Failed to terminate verified Codex Store process {process_id}: {error}"),
+    ))
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1642,7 +1655,7 @@ impl PlatformHooks for WindowsPlatformHooks {
 #[cfg(test)]
 mod tests {
     #[cfg(target_os = "windows")]
-    use super::open_verified_codex_process;
+    use super::{open_verified_codex_process, terminate_verified_process};
     use super::{
         build_app_server_command, build_login_browser_command, discover_real_codex_cli_path,
         is_acceptable_real_codex_cli_path, load_install_state, login_browser_for_profile,
@@ -2495,6 +2508,30 @@ mod tests {
         assert!(open_verified_codex_process(std::process::id())
             .unwrap()
             .is_none());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn force_termination_accepts_a_process_whose_exit_is_already_in_flight() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::TerminateProcess;
+
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let handle = child.as_raw_handle();
+
+        // An earlier force pass (or the Electron main process going away) has
+        // already started this exit, so TerminateProcess now reports
+        // ERROR_ACCESS_DENIED while the process is still running down.
+        assert_ne!(unsafe { TerminateProcess(handle, 1) }, 0);
+        terminate_verified_process(handle, child.id()).unwrap();
+        // Once the process has fully exited, the same call keeps succeeding.
+        terminate_verified_process(handle, child.id()).unwrap();
+        child.wait().unwrap();
     }
 
     enum FakeSnapshot {

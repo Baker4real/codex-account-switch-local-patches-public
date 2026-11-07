@@ -9,6 +9,7 @@ intent: "Changelog"
 
 ## Unreleased
 
+- 修复「重启 Codex」与账号切换偶发报 `APP_EXIT_COMMAND_FAILED`（`Failed to terminate verified Codex Store process <pid>: 5`）的问题：强制结束阶段会对已在退出中的包内进程（上一轮已结束，或随 Electron 主进程一起退出）再调 `TerminateProcess`，Windows 对这种进程固定返回 `ERROR_ACCESS_DENIED`；原逻辑只做 0 ms 检查，进程还在收尾就判失败并中止重启。现在最多等 3 秒确认它退出，退出即算成功，仍未退出才按原错误码报错；正常关闭流程和包身份校验不变。
 - 仓库迁到公开的 `Baker4real/codex-account-switch-local-patches-public`：应用里打开仓库主页和 Releases 页的入口、更新检查返回的发布页链接、README 的 Releases 链接和 issue 跟踪都改指新仓库。旧私有仓库归档只读，保留 #1–#25 历史 issue。迁移改写了本地补丁提交，SHA 已变；旧 clone 需把 `private` 远端改到新仓库，再用 `git reset --keep private/main` 对齐。
 - 发布卫生检查（CI 的 `npm run check:windows-release-hygiene`）改为扫描全部受跟踪文本文件里的 Tailscale/CGNAT 与 RFC 1918 地址和非示例邮箱（GitHub noreply、noreply 发件人放行，网段基址不算），失败信息只输出遮掩后的值，公开 CI 日志里不再出现原值；原先只查 `scripts/` 下 `user@私网地址` 的规则并入这项检查。
 - 远端 Windows 同步从每次构建的硬性完成条件改为按需操作（owner 2026-09-18 裁定）：同构建 loader 与本机安装校验完成即视为发布完成；远端需要更新时仍按既有部署合同（只读 inspect、停目标进程、exe+loader 成套替换、远端哈希复核）执行。
