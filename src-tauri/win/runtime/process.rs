@@ -12,13 +12,20 @@ use std::time::Duration;
 
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, APPMODEL_ERROR_NO_PACKAGE, ERROR_INSUFFICIENT_BUFFER,
-    ERROR_INVALID_PARAMETER, HANDLE, HWND, LPARAM, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, APPMODEL_ERROR_NO_APPLICATION, APPMODEL_ERROR_NO_PACKAGE,
+    ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES,
+    HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_OBJECT_0,
 };
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
 #[cfg(target_os = "windows")]
-use windows_sys::Win32::Storage::Packaging::Appx::GetPackageFullName;
+use windows_sys::Win32::Storage::Packaging::Appx::{
+    GetApplicationUserModelId, GetPackageFullName, GetPackagesByPackageFamily,
+};
+#[cfg(target_os = "windows")]
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::System::Threading::{
     OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -48,6 +55,8 @@ use super::paths::{get_codex_home, get_install_state_file};
 
 const WINDOWS_STORE_PACKAGE_PREFIX: &str = "OpenAI.Codex_";
 const WINDOWS_STORE_PACKAGE_SUFFIX: &str = "__2p2nqsd0c76g0";
+const WINDOWS_STORE_PACKAGE_FAMILY_NAME: &str = "OpenAI.Codex_2p2nqsd0c76g0";
+const MANAGED_WINDOWS_STORE_APP_IDS: [&str; 2] = ["app", "skydive"];
 const WINDOWS_INVOKABLE_SUFFIXES: [&str; 4] = ["cmd", "exe", "bat", "com"];
 const WINDOWS_APPS_PATH_SEGMENT: &str = r"\microsoft\windowsapps\";
 const WINDOWS_STORE_APP_ID: &str = "OpenAI.Codex_2p2nqsd0c76g0!App";
@@ -55,6 +64,9 @@ const WINDOWS_STORE_SHELL_PREFIX: &str = r"shell:AppsFolder\";
 const WHERE_CODEX_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_VERSION_MANAGER_DIRECTORIES: usize = 32;
 const PROFILE_SWITCH_EXIT_STABILITY_ATTEMPTS: usize = 3;
+const GRACEFUL_EXIT_POLL_ATTEMPTS: usize = 10;
+const FORCE_EXIT_POLL_ATTEMPTS: usize = 10;
+const APP_START_POLL_ATTEMPTS: usize = 50;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 static WINDOWS_APP_TARGET_CACHE: OnceLock<String> = OnceLock::new();
@@ -461,7 +473,32 @@ fn is_valid_windows_store_app_id(app_id: &str) -> bool {
     trimmed.starts_with("OpenAI.Codex_") && trimmed.ends_with("!App")
 }
 
+#[cfg(target_os = "windows")]
+fn has_registered_codex_store_package() -> bool {
+    let family: Vec<u16> = WINDOWS_STORE_PACKAGE_FAMILY_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut count = 0u32;
+    let mut buffer_length = 0u32;
+    let status = unsafe {
+        GetPackagesByPackageFamily(
+            family.as_ptr(),
+            &mut count,
+            std::ptr::null_mut(),
+            &mut buffer_length,
+            std::ptr::null_mut(),
+        )
+    };
+    (status == 0 || status == ERROR_INSUFFICIENT_BUFFER) && count > 0
+}
+
 fn detect_windows_store_app_target() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    if has_registered_codex_store_package() {
+        return Some(windows_store_shell_target(WINDOWS_STORE_APP_ID));
+    }
+
     if !cfg!(target_os = "windows") {
         return None;
     }
@@ -469,7 +506,7 @@ fn detect_windows_store_app_target() -> Option<String> {
     let script = format!(
         "$package = Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction SilentlyContinue; \
          if ($package) {{ \
-           $appId = Get-StartApps | Where-Object {{ $_.AppID -like 'OpenAI.Codex*' }} | Select-Object -First 1 -ExpandProperty AppID; \
+           $appId = Get-StartApps | Where-Object {{ $_.AppID -like 'OpenAI.Codex*!App' }} | Select-Object -First 1 -ExpandProperty AppID; \
            if ($appId) {{ $appId }} else {{ '{WINDOWS_STORE_APP_ID}' }} \
          }}"
     );
@@ -503,6 +540,36 @@ fn is_windows_store_codex_package(package_name: &str) -> bool {
         && package_name.ends_with(&WINDOWS_STORE_PACKAGE_SUFFIX.to_ascii_lowercase())
 }
 
+fn is_managed_windows_store_app_id(app_id: &str) -> bool {
+    let app_id = app_id.trim();
+    MANAGED_WINDOWS_STORE_APP_IDS
+        .iter()
+        .any(|allowed| app_id.eq_ignore_ascii_case(allowed))
+}
+
+/// Restrict desktop lifecycle operations to the Codex desktop application
+/// (`!App` and `!Skydive`) and the children that inherit its AUMID. Auxiliary
+/// package entry points such as browser-owned `CodexChromeNativeHost`
+/// (`extension-host.exe`) and `CodexCoreCommandRunner` share the same MSIX
+/// package full name, but are owned externally and must neither block
+/// shutdown nor falsify startup checks.
+fn is_managed_codex_store_identity(
+    package_full_name: &str,
+    app_user_model_id: Option<&str>,
+) -> bool {
+    if !is_windows_store_codex_package(package_full_name) {
+        return false;
+    }
+    let Some(aumid) = app_user_model_id else {
+        return true;
+    };
+    let Some((family, app_id)) = aumid.trim().rsplit_once('!') else {
+        return false;
+    };
+    family.eq_ignore_ascii_case(WINDOWS_STORE_PACKAGE_FAMILY_NAME)
+        && is_managed_windows_store_app_id(app_id)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WindowsStoreProcess {
     image_name: String,
@@ -532,66 +599,85 @@ trait AppProcessOps {
     fn sleep(&mut self, duration: Duration);
 }
 
-fn parse_windows_store_processes(stdout: &str) -> AppResult<Vec<WindowsStoreProcess>> {
-    let mut processes = Vec::new();
+#[cfg(target_os = "windows")]
+struct SnapshotHandle(HANDLE);
 
-    for line in stdout.lines() {
-        let line = line.trim().trim_start_matches('\u{feff}');
-        let contains_codex_package = {
-            let line = line.to_ascii_lowercase();
-            line.contains(&WINDOWS_STORE_PACKAGE_PREFIX.to_ascii_lowercase())
-                && line.contains(&WINDOWS_STORE_PACKAGE_SUFFIX.to_ascii_lowercase())
-        };
-        let Some(row) = line
-            .strip_prefix('"')
-            .and_then(|value| value.strip_suffix('"'))
-        else {
-            if contains_codex_package {
-                return Err(AppError::new(
-                    "APP_PROCESS_QUERY_FAILED",
-                    "Codex Store process row was not valid tasklist CSV.",
-                ));
-            }
-            continue;
-        };
-        let fields = row.split("\",\"").collect::<Vec<_>>();
-        let Some(package_name) = fields.last() else {
-            if contains_codex_package {
-                return Err(AppError::new(
-                    "APP_PROCESS_QUERY_FAILED",
-                    "Codex Store process row did not contain package metadata.",
-                ));
-            }
-            continue;
-        };
-        if !is_windows_store_codex_package(package_name) {
-            if contains_codex_package {
-                return Err(AppError::new(
-                    "APP_PROCESS_QUERY_FAILED",
-                    "Codex Store package identity was not in the expected tasklist column.",
-                ));
-            }
-            continue;
+#[cfg(target_os = "windows")]
+impl Drop for SnapshotHandle {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0);
         }
-        let Some(image_name) = fields.first() else {
-            return Err(AppError::new(
-                "APP_PROCESS_QUERY_FAILED",
-                "Codex Store process row did not contain an image name.",
-            ));
-        };
-        let Some(raw_pid) = fields.get(1) else {
-            return Err(AppError::new(
-                "APP_PROCESS_QUERY_FAILED",
-                "Codex Store process row did not contain a PID.",
-            ));
-        };
-        let pid = raw_pid.parse::<u32>().map_err(|error| {
-            AppError::new(
-                "APP_PROCESS_QUERY_FAILED",
-                format!("Codex Store process row contained an invalid PID: {error}"),
-            )
-        })?;
-        processes.push(WindowsStoreProcess::new(*image_name, pid));
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn query_windows_store_processes() -> AppResult<Vec<WindowsStoreProcess>> {
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+        let error = unsafe { GetLastError() };
+        return Err(AppError::new(
+            "APP_PROCESS_QUERY_FAILED",
+            format!("Failed to snapshot Windows processes: {error}"),
+        ));
+    }
+    let snapshot = SnapshotHandle(snapshot);
+
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    if unsafe { Process32FirstW(snapshot.0, &mut entry) } == 0 {
+        let error = unsafe { GetLastError() };
+        return Err(AppError::new(
+            "APP_PROCESS_QUERY_FAILED",
+            format!("Failed to enumerate Windows processes: {error}"),
+        ));
+    }
+
+    let mut processes = Vec::new();
+    loop {
+        let pid = entry.th32ProcessID;
+        if pid != 0 {
+            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if handle.is_null() {
+                let error = unsafe { GetLastError() };
+                if error != ERROR_ACCESS_DENIED && error != ERROR_INVALID_PARAMETER {
+                    return Err(AppError::new(
+                        "APP_PROCESS_QUERY_FAILED",
+                        format!("Failed to inspect Windows process {pid}: {error}"),
+                    ));
+                }
+            } else {
+                let handle = VerifiedCodexProcessHandle(handle);
+                if let Some(package_name) = package_full_name_for_process(handle.0)? {
+                    if is_windows_store_codex_package(&package_name) {
+                        let app_user_model_id = application_user_model_id_for_process(handle.0)?;
+                        if is_managed_codex_store_identity(
+                            &package_name,
+                            app_user_model_id.as_deref(),
+                        ) {
+                            let end = entry
+                                .szExeFile
+                                .iter()
+                                .position(|value| *value == 0)
+                                .unwrap_or(entry.szExeFile.len());
+                            let image_name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+                            processes.push(WindowsStoreProcess::new(image_name, pid));
+                        }
+                    }
+                }
+            }
+        }
+
+        if unsafe { Process32NextW(snapshot.0, &mut entry) } == 0 {
+            let error = unsafe { GetLastError() };
+            if error != ERROR_NO_MORE_FILES {
+                return Err(AppError::new(
+                    "APP_PROCESS_QUERY_FAILED",
+                    format!("Failed while iterating Windows processes: {error}"),
+                ));
+            }
+            break;
+        }
     }
 
     processes.sort_unstable_by_key(|process| process.process_id);
@@ -599,29 +685,12 @@ fn parse_windows_store_processes(stdout: &str) -> AppResult<Vec<WindowsStoreProc
     Ok(processes)
 }
 
+#[cfg(not(target_os = "windows"))]
 fn query_windows_store_processes() -> AppResult<Vec<WindowsStoreProcess>> {
-    let mut command = Command::new("tasklist");
-    command.args(["/APPS", "/FO", "CSV", "/NH"]);
-
-    let output = hide_console_window(&mut command)
-        .output()
-        .map_err(|error| {
-            AppError::new(
-                "APP_PROCESS_QUERY_FAILED",
-                format!("Failed to query Codex Store processes: {error}"),
-            )
-        })?;
-    if !output.status.success() {
-        return Err(AppError::new(
-            "APP_PROCESS_QUERY_FAILED",
-            format!(
-                "Codex Store process query exited with status {}.",
-                output.status
-            ),
-        ));
-    }
-
-    parse_windows_store_processes(&String::from_utf8_lossy(&output.stdout))
+    Err(AppError::new(
+        "APP_PROCESS_QUERY_FAILED",
+        "Codex Store process queries are only supported on Windows.",
+    ))
 }
 
 pub fn open_or_activate_codex_app(_codex_home: Option<&Path>) -> AppResult<String> {
@@ -1214,7 +1283,10 @@ fn package_full_name_for_process(handle: HANDLE) -> AppResult<Option<String>> {
     let mut buffer_length = 0u32;
     let first_status =
         unsafe { GetPackageFullName(handle, &mut buffer_length, std::ptr::null_mut()) };
-    if first_status == APPMODEL_ERROR_NO_PACKAGE || first_status == ERROR_INVALID_PARAMETER {
+    if first_status == APPMODEL_ERROR_NO_PACKAGE
+        || first_status == ERROR_INVALID_PARAMETER
+        || first_status == ERROR_ACCESS_DENIED
+    {
         return Ok(None);
     }
     if first_status != ERROR_INSUFFICIENT_BUFFER || buffer_length == 0 {
@@ -1227,7 +1299,10 @@ fn package_full_name_for_process(handle: HANDLE) -> AppResult<Option<String>> {
     let mut buffer = vec![0u16; buffer_length as usize];
     let second_status =
         unsafe { GetPackageFullName(handle, &mut buffer_length, buffer.as_mut_ptr()) };
-    if second_status == APPMODEL_ERROR_NO_PACKAGE || second_status == ERROR_INVALID_PARAMETER {
+    if second_status == APPMODEL_ERROR_NO_PACKAGE
+        || second_status == ERROR_INVALID_PARAMETER
+        || second_status == ERROR_ACCESS_DENIED
+    {
         return Ok(None);
     }
     if second_status != 0 {
@@ -1252,6 +1327,49 @@ fn package_full_name_for_process(handle: HANDLE) -> AppResult<Option<String>> {
 }
 
 #[cfg(target_os = "windows")]
+fn application_user_model_id_for_process(handle: HANDLE) -> AppResult<Option<String>> {
+    let mut buffer_length = 0u32;
+    let first_status = unsafe {
+        GetApplicationUserModelId(handle, &mut buffer_length, std::ptr::null_mut())
+    };
+    if first_status == APPMODEL_ERROR_NO_APPLICATION || first_status == ERROR_INVALID_PARAMETER {
+        return Ok(None);
+    }
+    if first_status != ERROR_INSUFFICIENT_BUFFER || buffer_length == 0 {
+        return Err(AppError::new(
+            "APP_PROCESS_QUERY_FAILED",
+            format!("Failed to size Store application user model ID buffer: {first_status}"),
+        ));
+    }
+
+    let mut buffer = vec![0u16; buffer_length as usize];
+    let second_status =
+        unsafe { GetApplicationUserModelId(handle, &mut buffer_length, buffer.as_mut_ptr()) };
+    if second_status == APPMODEL_ERROR_NO_APPLICATION || second_status == ERROR_INVALID_PARAMETER {
+        return Ok(None);
+    }
+    if second_status != 0 {
+        return Err(AppError::new(
+            "APP_PROCESS_QUERY_FAILED",
+            format!("Failed to read Store application user model ID: {second_status}"),
+        ));
+    }
+
+    let end = buffer
+        .iter()
+        .position(|value| *value == 0)
+        .unwrap_or(buffer.len());
+    String::from_utf16(&buffer[..end])
+        .map(Some)
+        .map_err(|error| {
+            AppError::new(
+                "APP_PROCESS_QUERY_FAILED",
+                format!("Store application user model ID was not valid UTF-16: {error}"),
+            )
+        })
+}
+
+#[cfg(target_os = "windows")]
 fn open_verified_codex_process(process_id: u32) -> AppResult<Option<VerifiedCodexProcessHandle>> {
     let desired_access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE;
     let handle = unsafe { OpenProcess(desired_access, 0, process_id) };
@@ -1270,7 +1388,8 @@ fn open_verified_codex_process(process_id: u32) -> AppResult<Option<VerifiedCode
     let Some(package_name) = package_full_name_for_process(handle.0)? else {
         return Ok(None);
     };
-    if !is_windows_store_codex_package(&package_name) {
+    let app_user_model_id = application_user_model_id_for_process(handle.0)?;
+    if !is_managed_codex_store_identity(&package_name, app_user_model_id.as_deref()) {
         return Ok(None);
     }
 
@@ -1425,6 +1544,15 @@ fn wait_for_stable_app_exit<O: AppProcessOps + ?Sized>(
     Ok(false)
 }
 
+fn order_force_termination_pids(processes: &[WindowsStoreProcess]) -> Vec<u32> {
+    let mut ordered = processes.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|process| (!process.is_ui_host(), process.process_id));
+    ordered
+        .into_iter()
+        .map(|process| process.process_id)
+        .collect()
+}
+
 fn force_remaining_app_processes_until_stable<O: AppProcessOps + ?Sized>(
     ops: &mut O,
     attempts: usize,
@@ -1441,10 +1569,7 @@ fn force_remaining_app_processes_until_stable<O: AppProcessOps + ?Sized>(
             }
         } else {
             consecutive_empty_snapshots = 0;
-            let process_ids = processes
-                .iter()
-                .map(|process| process.process_id)
-                .collect::<Vec<_>>();
+            let process_ids = order_force_termination_pids(&processes);
             observation.forced_termination = true;
             ops.terminate(&process_ids, true)?;
         }
@@ -1480,12 +1605,12 @@ fn quit_codex_app_with_ops_observed<O: AppProcessOps + ?Sized>(
 
     if !ui_process_ids.is_empty() {
         ops.terminate(&ui_process_ids, false)?;
-        if wait_for_stable_app_exit(ops, 20, observation)? {
+        if wait_for_stable_app_exit(ops, GRACEFUL_EXIT_POLL_ATTEMPTS, observation)? {
             return Ok(observation.app_was_running);
         }
     }
 
-    if force_remaining_app_processes_until_stable(ops, 10, observation)? {
+    if force_remaining_app_processes_until_stable(ops, FORCE_EXIT_POLL_ATTEMPTS, observation)? {
         return Ok(observation.app_was_running);
     }
 
@@ -1565,7 +1690,7 @@ fn wait_for_codex_app_start_with_ops<O: AppProcessOps + ?Sized>(
 }
 
 pub fn wait_for_codex_app_start() -> AppResult<()> {
-    wait_for_codex_app_start_with_ops(&mut SystemAppProcessOps, 25)
+    wait_for_codex_app_start_with_ops(&mut SystemAppProcessOps, APP_START_POLL_ATTEMPTS)
 }
 
 impl PlatformHooks for WindowsPlatformHooks {
@@ -1659,14 +1784,15 @@ mod tests {
     use super::{open_verified_codex_process, terminate_verified_process};
     use super::{
         build_app_server_command, build_login_browser_command, discover_real_codex_cli_path,
-        is_acceptable_real_codex_cli_path, load_install_state, login_browser_for_profile,
-        looks_like_codex_version, parse_windows_store_processes, quit_codex_app_with_ops,
-        quit_codex_app_with_ops_observed, redetect_runnable_codex_cli_paths,
-        resolve_login_browser_app_server_launch, resolve_real_codex_cli,
-        resolve_windows_app_target, suggested_codex_cli_paths, wait_for_codex_app_start_with_ops,
-        where_codex_candidate_paths_with_timeout, windows_store_shell_target, AppExitObservation,
-        AppLaunchTarget, AppProcessOps, InstallState, LoginBrowser, LoginBrowserLaunch,
-        WindowsPlatformHooks, WindowsStoreProcess, WINDOWS_STORE_APP_ID,
+        is_acceptable_real_codex_cli_path, is_managed_codex_store_identity,
+        is_valid_windows_store_app_id, load_install_state, login_browser_for_profile,
+        looks_like_codex_version, quit_codex_app_with_ops, quit_codex_app_with_ops_observed,
+        redetect_runnable_codex_cli_paths, resolve_login_browser_app_server_launch,
+        resolve_real_codex_cli, resolve_windows_app_target, suggested_codex_cli_paths,
+        wait_for_codex_app_start_with_ops, where_codex_candidate_paths_with_timeout,
+        windows_store_shell_target, AppExitObservation, AppLaunchTarget, AppProcessOps,
+        InstallState, LoginBrowser, LoginBrowserLaunch, WindowsPlatformHooks, WindowsStoreProcess,
+        GRACEFUL_EXIT_POLL_ATTEMPTS, WINDOWS_STORE_APP_ID,
     };
     use crate::errors::{AppError, AppResult};
     use crate::platform::hooks::PlatformHooks;
@@ -2461,39 +2587,62 @@ mod tests {
     }
 
     #[test]
-    fn windows_store_process_query_is_package_scoped() {
-        let tasklist = concat!(
-            "\u{feff}\"ChatGPT.exe (App)\",\"46048\",\"514,408 K\",\"OpenAI.Codex_26.707.3748.0_x64__2p2nqsd0c76g0\"\r\n",
-            "\"codex.exe (App)\",\"31664\",\"334,712 K\",\"OpenAI.Codex_26.707.3748.0_x64__2p2nqsd0c76g0\"\n",
-            "\"ChatGPT.exe (App)\",\"777\",\"100 K\",\"OpenAI.ChatGPT_9.9.9.0_x64__2p2nqsd0c76g0\"\n",
-            "INFO: No matching tasks are running.\n",
-        );
+    fn windows_store_identity_includes_desktop_apps_and_excludes_external_hosts() {
+        let codex_pkg = "OpenAI.Codex_26.1218.14179.0_x64__2p2nqsd0c76g0";
 
-        let processes = parse_windows_store_processes(tasklist).unwrap();
-        assert_eq!(
-            processes,
-            vec![
-                WindowsStoreProcess::new("codex.exe (App)", 31664),
-                WindowsStoreProcess::new("ChatGPT.exe (App)", 46048),
-            ]
-        );
+        assert!(is_managed_codex_store_identity(
+            codex_pkg,
+            Some("OpenAI.Codex_2p2nqsd0c76g0!App")
+        ));
+        assert!(is_managed_codex_store_identity(
+            codex_pkg,
+            Some("OpenAI.Codex_2p2nqsd0c76g0!Skydive")
+        ));
+        assert!(is_managed_codex_store_identity(codex_pkg, None));
+
+        // Browser-owned native messaging hosts and external execution aliases
+        // share the MSIX package full name but must never be stopped by desktop
+        // restarts or profile switches.
+        assert!(!is_managed_codex_store_identity(
+            codex_pkg,
+            Some("OpenAI.Codex_2p2nqsd0c76g0!CodexChromeNativeHost")
+        ));
+        assert!(!is_managed_codex_store_identity(
+            codex_pkg,
+            Some("OpenAI.Codex_2p2nqsd0c76g0!CodexCoreCommandRunner")
+        ));
+        assert!(!is_managed_codex_store_identity(
+            codex_pkg,
+            Some("OpenAI.Codex_2p2nqsd0c76g0!FutureBrowserNativeHost")
+        ));
+        assert!(!is_managed_codex_store_identity(
+            codex_pkg,
+            Some("OpenAI.ChatGPT_2p2nqsd0c76g0!App")
+        ));
+        assert!(!is_managed_codex_store_identity(
+            "OpenAI.ChatGPT_9.9.9.0_x64__2p2nqsd0c76g0",
+            Some("OpenAI.Codex_2p2nqsd0c76g0!App")
+        ));
+        assert!(!is_managed_codex_store_identity(
+            codex_pkg,
+            Some("malformed-aumid-without-bang")
+        ));
     }
 
     #[test]
-    fn windows_store_process_query_rejects_malformed_codex_package_rows() {
-        let malformed =
-            "ChatGPT.exe (App),46048,514 K,OpenAI.Codex_26.707.3748.0_x64__2p2nqsd0c76g0\n";
-
-        let error = parse_windows_store_processes(malformed).unwrap_err();
-
-        assert_eq!(error.error_code, "APP_PROCESS_QUERY_FAILED");
-
-        let shifted_package_column = concat!(
-            "\"ChatGPT.exe (App)\",\"46048\",\"514 K\",",
-            "\"OpenAI.Codex_26.707.3748.0_x64__2p2nqsd0c76g0\",\"unexpected\"\n",
-        );
-        let error = parse_windows_store_processes(shifted_package_column).unwrap_err();
-        assert_eq!(error.error_code, "APP_PROCESS_QUERY_FAILED");
+    fn windows_store_app_id_validation_accepts_only_main_app_entry() {
+        assert!(is_valid_windows_store_app_id(
+            "OpenAI.Codex_2p2nqsd0c76g0!App"
+        ));
+        assert!(!is_valid_windows_store_app_id(
+            "OpenAI.Codex_2p2nqsd0c76g0!Skydive"
+        ));
+        assert!(!is_valid_windows_store_app_id(
+            "OpenAI.Codex_2p2nqsd0c76g0!CodexChromeNativeHost"
+        ));
+        assert!(!is_valid_windows_store_app_id(
+            "OpenAI.ChatGPT_2p2nqsd0c76g0!App"
+        ));
     }
 
     #[test]
@@ -2509,6 +2658,67 @@ mod tests {
         assert!(open_verified_codex_process(std::process::id())
             .unwrap()
             .is_none());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn live_windows_store_process_query_excludes_chrome_native_host() {
+        let processes = super::query_windows_store_processes().unwrap();
+        let leaked_native_hosts = processes
+            .iter()
+            .filter(|process| {
+                let lower = process.image_name.to_ascii_lowercase();
+                lower.contains("extension-host.exe") || lower.contains("codexchromenativehost")
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            leaked_native_hosts.is_empty(),
+            "desktop lifecycle snapshot must exclude browser-owned CodexChromeNativeHost: {leaked_native_hosts:?}"
+        );
+
+        let tasklist = std::process::Command::new("tasklist")
+            .args(["/APPS", "/FO", "CSV", "/NH"])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&tasklist.stdout);
+        for line in stdout.lines() {
+            let Some(row) = line
+                .trim()
+                .trim_start_matches('\u{feff}')
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+            else {
+                continue;
+            };
+            let fields = row.split("\",\"").collect::<Vec<_>>();
+            let (Some(image), Some(raw_pid), Some(pkg)) =
+                (fields.first(), fields.get(1), fields.last())
+            else {
+                continue;
+            };
+            if !super::is_windows_store_codex_package(pkg) {
+                continue;
+            }
+            let Some(pid) = raw_pid.parse::<u32>().ok() else {
+                continue;
+            };
+            let lower_image = image.to_ascii_lowercase();
+            if lower_image.contains("codexchromenativehost") {
+                assert!(
+                    open_verified_codex_process(pid).unwrap().is_none(),
+                    "handle verification must reject browser-owned CodexChromeNativeHost pid {pid}"
+                );
+            } else if lower_image.starts_with("chatgpt.exe (app)") {
+                assert!(
+                    processes.iter().any(|process| process.process_id == pid),
+                    "positive control: desktop ChatGPT.exe (App) pid {pid} must be present in snapshot"
+                );
+                assert!(
+                    open_verified_codex_process(pid).unwrap().is_some(),
+                    "positive control: handle verification must accept desktop ChatGPT.exe (App) pid {pid}"
+                );
+            }
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -2734,6 +2944,32 @@ mod tests {
         let mut observation = AppExitObservation::default();
         assert!(!quit_codex_app_with_ops_observed(&mut forced, &mut observation).unwrap());
         assert!(observation.forced_termination);
+    }
+
+    #[test]
+    fn windows_store_force_shutdown_terminates_ui_host_before_lower_pid_backend() {
+        let mut snapshots = vec![FakeSnapshot::Processes(vec![
+            backend_process(22892),
+            ui_process(35904),
+        ])];
+        // Graceful WM_CLOSE polls never empty because Owl stays tray-resident on Windows.
+        snapshots.extend((0..GRACEFUL_EXIT_POLL_ATTEMPTS).map(|_| {
+            FakeSnapshot::Processes(vec![backend_process(22892), ui_process(35904)])
+        }));
+        // Force pass snapshot still has backend at a lower PID than ChatGPT.exe.
+        snapshots.push(FakeSnapshot::Processes(vec![
+            backend_process(22892),
+            ui_process(35904),
+        ]));
+        snapshots.push(FakeSnapshot::Processes(Vec::new()));
+        snapshots.push(FakeSnapshot::Processes(Vec::new()));
+        let mut ops = FakeAppProcessOps::new(snapshots);
+
+        assert!(quit_codex_app_with_ops(&mut ops).unwrap());
+        assert_eq!(
+            ops.terminations,
+            vec![(vec![35904], false), (vec![35904, 22892], true)]
+        );
     }
 
     #[test]

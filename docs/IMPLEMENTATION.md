@@ -55,8 +55,11 @@ shim 当成真实 CLI。
 
 事务顺序如下：
 
-1. 按 Store 包身份发现 Codex 进程。对已验证的 `ChatGPT.exe` 先发 `WM_CLOSE`，再在有界
-   等待后处理同一包的剩余句柄；退出和初始空状态都要求连续两个空快照。
+1. 通过原生 Win32 进程快照按 Store 包身份与 AppUserModelId（仅 `!App` / `!Skydive`，
+   排除浏览器托管的 `!CodexChromeNativeHost` 与外部别名 `!CodexCoreCommandRunner`）发现
+   Codex 桌面进程，并在操作前用已打开句柄复核包身份与 AUMID。对已验证的 `ChatGPT.exe` 先发
+   `WM_CLOSE`，在有界等待后按 UI 宿主优先顺序处理剩余受管句柄；退出和初始空状态都要求连续
+   两个空快照。
 2. 读取 live `auth.json` 身份，按 `account_id` / 规范化 email 查找实际所属 profile。
    marker 只有在身份匹配、或确实是空占位槽位时才可使用；身份已知但未管理时拒绝写回并
    清理活动提示。

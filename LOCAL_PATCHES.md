@@ -221,12 +221,16 @@ npm run deploy:windows:remote-desktop -- -RemoteTarget '<user>@<host>' -RemoteDe
   profile 目录整棵覆盖 live `skills`、`AGENTS.md`、`rules`、`memories`、
   `vendor_imports`、插件/cache/sqlite 或其它全局运行时资产。即使旧 profile
   目录里残留这些污染条目，切换和反向备份也必须忽略它们。
-- Windows profile 切换必须按 `OpenAI.Codex_*__2p2nqsd0c76g0` Store 包身份发现
-  整棵应用进程，并在采取退出动作前用已打开的进程句柄再次核对包身份；不得恢复
-  按镜像名执行 `taskkill /IM Codex.exe`、`taskkill /IM ChatGPT.exe` 或 `/T` 的旧逻辑。
-  先向已验证的 `ChatGPT.exe` 顶层窗口发送 `WM_CLOSE`，超时后才能强制结束仍属于
-  同一包的句柄；退出和初始空状态都必须经连续空快照确认。强制结束时，已在退出中的
-  进程会让 `TerminateProcess` 返回 `ERROR_ACCESS_DENIED`，必须在有上限的等待内确认
+- Windows profile 切换必须按 `OpenAI.Codex_*__2p2nqsd0c76g0` Store 包身份与
+  AppUserModelId（仅桌面应用入口 `!App` / `!Skydive`，排除由浏览器托管的
+  `!CodexChromeNativeHost` 与外部命令入口 `!CodexCoreCommandRunner`）通过原生
+  Win32 进程快照和句柄复核发现整棵应用进程，并在采取退出动作前用已打开的进程句柄再次核对
+  包身份与 AUMID；不得恢复按镜像名执行 `taskkill /IM Codex.exe`、`taskkill /IM ChatGPT.exe`
+  或 `/T` 的旧逻辑。启动目标优先经 `GetPackagesByPackageFamily` 解析，PowerShell 回退只接受
+  `OpenAI.Codex*!App`。
+  先向已验证的 `ChatGPT.exe` 顶层窗口发送 `WM_CLOSE`，超时后按 `ChatGPT.exe` UI 宿主优先顺序
+  强制结束仍属于同一受管应用入口的句柄；退出和初始空状态都必须经连续空快照确认。强制结束时，
+  已在退出中的进程会让 `TerminateProcess` 返回 `ERROR_ACCESS_DENIED`，必须在有上限的等待内确认
   该句柄退出后才算成功，不得退回 0 ms 检查直接报 `APP_EXIT_COMMAND_FAILED`。
   切换事务要在快照前后复核进程稳定性，若提交期 Store 进程重现则重新覆盖目标账号态；
   任何失败必须先恢复 root、原槽位、活动标记、索引和归因文件，再至多重开一次 Codex。

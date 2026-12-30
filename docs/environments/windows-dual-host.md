@@ -68,5 +68,5 @@ UU 仅在 SSH 不可用时用于 bootstrap、诊断或受限救援；它不是�
 
 ```powershell
 npm run deploy:windows:remote-desktop -- -RemoteTarget '<家里→自习室目标>' -RemoteDesktopLink 'D:\桌面\codex_switch.lnk' -IdentityFile '<家里→自习室 identity>' -KnownHostsPath '<家里→自习室 known_hosts>' -EvidenceRoot 'D:\agents\run-evidence\codex-account-switch' -InspectOnly
-npm run deploy:windows:remote-desktop -- -RemoteTarget '<家里→自习室目标>' -RemoteDesktopLink 'D:\桌面\codex_switch.lnk' -IdentityFile '<家里→自习室 identity>' -KnownHostsPath '<家里→自习室 known_hosts>' -RemoteStageRoot 'D:\Codex\.codex\run-evidence\replicator\manual-artifacts\codex-account-switch' -EvidenceRoot 'D:\agents\run-evidence\codex-account-switch' -TransferLedgerScript 'D:\Codex\.codex\skills\ssh-transfer-ledger\scripts\record_transfer_attempt.py' -PythonPath 'D:\Codex\tools\python314-official\python.exe'
+npm run deploy:windows:remote-desktop -- -RemoteTarget '<家里→自习室目标>' -RemoteDesktopLink 'D:\桌面\codex_switch.lnk' -IdentityFile '<家里→自习室 identity>' -KnownHostsPath '<家里→自习室 known_hosts>' -RemoteStageRoot 'D:\Codex\.codex\run-evidence\replicator\manual-artifacts\codex-account-switch' -EvidenceRoot 'D:\agents\run-evidence\codex-account-switch' -TransferLedgerScript 'D:\Codex\.codex\skills\ssh-transfer-ledger\scripts\record_transfer_attempt.py' -PythonPath 'D:\Dev\runtimes\python\3.15\python.exe'
 ```

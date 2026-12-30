@@ -46,6 +46,7 @@ const allowedEmailDomains = new Set([
 ]);
 
 const deployScriptPath = join(repoRoot, "scripts/deploy-remote-windows-desktop.ps1");
+const processRuntimePath = join(repoRoot, "src-tauri/win/runtime/process.rs");
 const buildWorkflowPath = join(repoRoot, ".github/workflows/build.yml");
 const packageJsonPath = join(repoRoot, "package.json");
 
@@ -218,6 +219,34 @@ const frontTestIndex = buildWorkflow.indexOf("npm run test:front");
 const hygieneIndex = buildWorkflow.indexOf("npm run check:windows-release-hygiene");
 if (hygieneIndex < 0 || frontTestIndex < 0 || hygieneIndex < frontTestIndex) {
   failures.push(".github/workflows/build.yml must run release hygiene after front-end tests");
+}
+
+const processRuntime = read(processRuntimePath);
+const processRuntimeProduction =
+  processRuntime.split(/#\[cfg\(test\)\]\s*mod\s+tests\b/)[0] ?? processRuntime;
+const processLifecycleRequirements = [
+  {
+    pattern: /\bGetApplicationUserModelId\b/,
+    message: "must verify Store AppUserModelId alongside package identity",
+  },
+  {
+    pattern: /\bis_managed_codex_store_identity\b/,
+    message: "must gate desktop lifecycle processes through is_managed_codex_store_identity",
+  },
+  {
+    pattern: /\bCreateToolhelp32Snapshot\b/,
+    message: "must discover Store processes via native Win32 process snapshots",
+  },
+];
+for (const requirement of processLifecycleRequirements) {
+  if (!requirement.pattern.test(processRuntimeProduction)) {
+    failures.push(`src-tauri/win/runtime/process.rs ${requirement.message}`);
+  }
+}
+if (/Command::new\(["'](?:tasklist|taskkill)["']\)/i.test(processRuntimeProduction)) {
+  failures.push(
+    "src-tauri/win/runtime/process.rs must not regress to shelling out to tasklist or taskkill",
+  );
 }
 
 for (const file of todoFiles.map((entry) => join(repoRoot, entry))) {
