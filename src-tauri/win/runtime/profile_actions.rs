@@ -283,6 +283,7 @@ pub fn clear_profile_account(profile_name: &str) -> AppResult<String> {
     Ok(profile_dir.to_string_lossy().into_owned())
 }
 
+#[cfg(test)]
 fn rename_profile_with_home(
     profile_name: &str,
     new_folder_name: &str,
